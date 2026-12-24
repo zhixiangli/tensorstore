@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OBJECT_STORE_GCS_FFI_ABI_MAJOR 1u
-#define OBJECT_STORE_GCS_FFI_ABI_MINOR 0u
+#define OBJECT_STORE_GCS_FFI_ABI_MINOR 1u
 
 /* Canonical gRPC / Abseil status codes. */
 typedef enum ObjectStoreGcsStatusCode {
@@ -112,6 +112,9 @@ typedef struct ObjectStoreGcsReadResult {
   const uint8_t* data;
   size_t len;
   ObjectStoreGcsBuffer* buffer;
+  /* ABI 1.1: only access this tail on a negotiated read_cached callback.
+   * Start of the live generation check in Unix nanoseconds, or 0 for fresh. */
+  int64_t validated_at_unix_ns;
 } ObjectStoreGcsReadResult;
 
 /* Conditional write / delete options. */
@@ -246,6 +249,18 @@ typedef struct ObjectStoreGcsFfiV1 {
   void (*op_cancel)(ObjectStoreGcsOp* op);
   void (*op_destroy)(ObjectStoreGcsOp* op);
   void (*buffer_free)(ObjectStoreGcsBuffer* buffer);
+
+  /* Optional ABI 1.1 extension. Check struct_size and the pointer before use.
+   * Like read, but unconditional reads may use a finalized descriptor of
+   * arbitrary age. The caller must not stamp the result as newly validated.
+   * Generation preconditions still require validation against live storage. */
+  ObjectStoreGcsOp* (*read_cached)(
+      ObjectStoreGcsStore* store,
+      const char* key,
+      size_t key_len,
+      const ObjectStoreGcsReadOptions* options,
+      ObjectStoreGcsReadCallback cb,
+      void* user_data);
 } ObjectStoreGcsFfiV1;
 
 /*

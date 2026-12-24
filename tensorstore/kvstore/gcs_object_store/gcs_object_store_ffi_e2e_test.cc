@@ -44,6 +44,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
+#include "absl/time/time.h"
 #include <nlohmann/json.hpp>
 #include "tensorstore/internal/env.h"
 #include "tensorstore/internal/global_initializer.h"
@@ -906,6 +907,29 @@ TEST(GcsObjectStoreFfiE2eTest, OcdbtConcurrentWrites) {
   options.get_store = [&] { return store; };
   options.num_iterations = 0x1f;
   tensorstore::internal::TestConcurrentWrites(options);
+}
+
+TEST(GcsObjectStoreFfiE2eTest, FreshReadAfterExternalOverwrite) {
+  REQUIRE_FFI_LIB_OR_SKIP();
+  auto writer = OpenGcsGrpcStore("freshness/");
+  auto reader = OpenObjectStore("bidi", "freshness/");
+  TENSORSTORE_ASSERT_OK(kvstore::Write(writer, "k", absl::Cord("old-value")));
+  kvstore::ReadOptions options;
+  options.staleness_bound = absl::InfinitePast();
+  options.byte_range = {0, 3};
+  EXPECT_THAT(kvstore::Read(reader, "k", options).result(),
+              MatchesKvsReadResult(absl::Cord("old")));
+  options.byte_range = {4, 9};
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto cached, kvstore::Read(reader, "k", options).result());
+  EXPECT_EQ(cached.value, absl::Cord("value"));
+  EXPECT_NE(cached.stamp.time, absl::InfinitePast());
+  TENSORSTORE_ASSERT_OK(kvstore::Write(writer, "k", absl::Cord("new-value")));
+  EXPECT_THAT(kvstore::Read(reader, "k").result(),
+              MatchesKvsReadResult(absl::Cord("new-value")));
+  TENSORSTORE_ASSERT_OK(kvstore::Delete(writer, "k"));
+  EXPECT_THAT(kvstore::Read(reader, "k").result(),
+              MatchesKvsReadResultNotFound());
 }
 
 TEST(GcsObjectStoreFfiE2eTest, CoexistenceWithGcsGrpc) {

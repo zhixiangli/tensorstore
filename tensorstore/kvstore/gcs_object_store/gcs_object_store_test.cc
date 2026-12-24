@@ -132,6 +132,7 @@ class InMemoryMockFfi {
     api_.store_open = &StoreOpen;
     api_.store_destroy = &StoreDestroy;
     api_.read = &Read;
+    api_.read_cached = &ReadCached;
     api_.write = &Write;
     api_.delete_object = &DeleteObject;
     api_.list = &List;
@@ -154,6 +155,7 @@ class InMemoryMockFfi {
     return last_open_config_;
   }
 
+  int cacheable_reads() const { return cacheable_reads_.load(); }
   int active_buffers() const { return active_buffers_.load(); }
   int total_buffers_freed() const { return total_buffers_freed_.load(); }
   int total_write_releases() const { return total_write_releases_.load(); }
@@ -255,6 +257,15 @@ class InMemoryMockFfi {
     auto* handle = reinterpret_cast<StoreHandle*>(store);
     handle->owner->active_stores_.fetch_sub(1);
     delete handle;
+  }
+
+  static ObjectStoreGcsOp* ReadCached(ObjectStoreGcsStore* store,
+                                      const char* key, size_t key_len,
+                                      const ObjectStoreGcsReadOptions* options,
+                                      ObjectStoreGcsReadCallback cb,
+                                      void* user_data) {
+    reinterpret_cast<StoreHandle*>(store)->owner->cacheable_reads_.fetch_add(1);
+    return Read(store, key, key_len, options, cb, user_data);
   }
 
   static ObjectStoreGcsOp* Read(ObjectStoreGcsStore* store, const char* key,
@@ -365,6 +376,7 @@ class InMemoryMockFfi {
     res.kind = OBJECT_STORE_GCS_READ_RESULT_VALUE;
     res.has_generation = 1;
     res.generation = obj.generation;
+    res.validated_at_unix_ns = 123456789;
     res.data = reinterpret_cast<const uint8_t*>(buf->data.data());
     res.len = buf->data.size();
     res.buffer = reinterpret_cast<ObjectStoreGcsBuffer*>(buf);
@@ -660,6 +672,7 @@ class InMemoryMockFfi {
   }
 
   ObjectStoreGcsFfiV1 api_ = {};
+  std::atomic<int> cacheable_reads_{0};
   absl::Mutex mutex_;
   absl::Mutex ops_mutex_;
   std::map<std::string, std::shared_ptr<BucketState>> buckets_
@@ -860,6 +873,55 @@ TEST(GcsObjectStoreTest, CredentialsForwarding) {
                          {"base", {{"type", "google_default"}}}}}}}})
           .result(),
       StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(GcsObjectStoreTest, CacheableReadDoesNotClaimFreshValidation) {
+  auto& mock = GetGlobalMock();
+  ScopedTestFfiApi guard(mock.api());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store, kvstore::Open({{"driver", "gcs_object_store"},
+                                 {"bucket", "freshness-bucket"}})
+                      .result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written, kvstore::Write(store, "k", absl::Cord("v")).result());
+  kvstore::ReadOptions options;
+  const int before = mock.cacheable_reads();
+  options.staleness_bound = absl::InfinitePast();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto cached,
+                                   kvstore::Read(store, "k", options).result());
+  EXPECT_EQ(cached.value, absl::Cord("v"));
+  EXPECT_EQ(cached.stamp.time, absl::FromUnixNanos(123456789));
+  options.generation_conditions.if_equal = written.generation;
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto checked,
+                                   kvstore::Read(store, "k", options).result());
+  EXPECT_GE(checked.stamp.time, written.time);
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto current,
+                                   kvstore::Read(store, "k").result());
+  EXPECT_GE(current.stamp.time, written.time);
+  options = {};
+  options.staleness_bound = written.time;
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto finite,
+                                   kvstore::Read(store, "k", options).result());
+  EXPECT_GE(finite.stamp.time, written.time);
+  EXPECT_EQ(mock.cacheable_reads(), before + 1);
+}
+
+TEST(GcsObjectStoreTest, OldApiFallsBackToFreshRead) {
+  auto& mock = GetGlobalMock();
+  auto legacy = *mock.api();
+  legacy.struct_size = offsetof(ObjectStoreGcsFfiV1, read_cached);
+  legacy.abi_minor = 0;
+  ScopedTestFfiApi guard(&legacy);
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store, kvstore::Open({{"driver", "gcs_object_store"},
+                                 {"bucket", "legacy-bucket"}})
+                      .result());
+  const int before = mock.cacheable_reads();
+  kvstore::ReadOptions options;
+  options.staleness_bound = absl::InfinitePast();
+  EXPECT_THAT(kvstore::Read(store, "absent", options).result(),
+              MatchesKvsReadResultNotFound());
+  EXPECT_EQ(mock.cacheable_reads(), before);
 }
 
 TEST(GcsObjectStoreTest, BatchReadCoalescing) {

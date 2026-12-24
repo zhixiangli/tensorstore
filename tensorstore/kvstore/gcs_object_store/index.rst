@@ -13,6 +13,11 @@ At runtime, the driver locates the shared library via the
 ``OBJECT_STORE_GCS_FFI_LIB`` environment variable, or the standard shared
 library search paths.
 
+With ABI 1.1 or newer, unconditional reads accepting any age (such as
+OCDBT immutable data ranges) may reuse a finalized object descriptor.
+Reads with a finite freshness bound, default reads, and conditional reads
+still validate against storage. ABI 1.0 libraries use fresh reads throughout.
+
 .. json:schema:: kvstore/gcs_object_store
 
 .. json:schema:: Context.gcs_user_project

@@ -229,6 +229,7 @@ tensorstore_cc_test(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:cord",
         "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

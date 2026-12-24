@@ -217,11 +217,13 @@ absl::Status ValidateFfiApiTable(std::string_view path,
         "got %u.%u.",
         path, OBJECT_STORE_GCS_FFI_ABI_MAJOR, api.abi_major, api.abi_minor));
   }
-  if (api.struct_size < sizeof(ObjectStoreGcsFfiV1)) {
+  // ABI 1.0 ends immediately before the optional cacheable read entry.
+  constexpr size_t kV1Size = offsetof(ObjectStoreGcsFfiV1, read_cached);
+  if (api.struct_size < kV1Size) {
     return absl::FailedPreconditionError(absl::StrFormat(
         "Incompatible object_store_gcs FFI struct_size in '%s': expected at "
         "least %zu, got %zu.",
-        path, sizeof(ObjectStoreGcsFfiV1), api.struct_size));
+        path, kV1Size, api.struct_size));
   }
   const auto check_fn = [&](const void* fn,
                             std::string_view name) -> absl::Status {

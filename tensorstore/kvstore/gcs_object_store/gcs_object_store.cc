@@ -351,6 +351,21 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
         promise(std::move(promise)),
         op(this->driver->api()) {}
 
+  // Only InfinitePast authorizes arbitrary-age reuse. Default and finite
+  // bounds, metadata probes and generation checks always go to the service.
+  bool AllowCachedRead() const {
+    const auto* api = driver->api();
+    return options.staleness_bound == absl::InfinitePast() &&
+           (!options.byte_range.IsRange() || options.byte_range.size() != 0) &&
+           StorageGeneration::IsUnknown(
+               options.generation_conditions.if_equal) &&
+           StorageGeneration::IsUnknown(
+               options.generation_conditions.if_not_equal) &&
+           api->abi_minor >= 1 &&
+           api->struct_size >= sizeof(ObjectStoreGcsFfiV1) &&
+           api->read_cached != nullptr;
+  }
+
   static void OnComplete(void* user_data, int32_t status_code,
                          const char* error_msg, size_t error_msg_len,
                          const ObjectStoreGcsReadResult* result) {
@@ -431,9 +446,16 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
                 gen, DecodeStorageGeneration(result->generation));
           }
           gcs_object_store_metrics.bytes_read.IncrementBy(cord.size());
+          // ABI 1.0 only provides the result prefix. On a cache hit, never
+          // advance the validation stamp to the time of this request.
+          auto stamp = self->start_time;
+          if (self->AllowCachedRead() && result->validated_at_unix_ns != 0) {
+            stamp = std::min(stamp,
+                             absl::FromUnixNanos(result->validated_at_unix_ns));
+          }
           return kvstore::ReadResult::Value(
               std::move(cord),
-              TimestampedStorageGeneration{std::move(gen), self->start_time});
+              TimestampedStorageGeneration{std::move(gen), stamp});
         }
         default: {
           free_buffer_if_present();
@@ -988,9 +1010,9 @@ Future<kvstore::ReadResult> GcsObjectStoreKeyValueStore::ReadImpl(
       [op_state] { op_state->op.Cancel(); });
 
   intrusive_ptr_increment(op_state.get());
-  ObjectStoreGcsOp* raw_op =
-      api_->read(store_, key.data(), key.size(), &ffi_opts,
-                 &ReadOp::OnComplete, op_state.get());
+  auto read = op_state->AllowCachedRead() ? api_->read_cached : api_->read;
+  ObjectStoreGcsOp* raw_op = read(store_, key.data(), key.size(), &ffi_opts,
+                                  &ReadOp::OnComplete, op_state.get());
   op_state->op.SetOp(raw_op);
   return std::move(pair.future);
 }
