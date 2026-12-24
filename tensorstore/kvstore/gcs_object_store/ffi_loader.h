@@ -1,0 +1,62 @@
+// Copyright 2026 The TensorStore Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef TENSORSTORE_KVSTORE_GCS_OBJECT_STORE_FFI_LOADER_H_
+#define TENSORSTORE_KVSTORE_GCS_OBJECT_STORE_FFI_LOADER_H_
+
+#include <string_view>
+
+#include "tensorstore/kvstore/gcs_object_store/ffi_api.h"
+#include "tensorstore/util/result.h"
+
+namespace tensorstore {
+namespace internal_gcs_object_store {
+
+/// Returns the process-wide `ObjectStoreGcsFfiV1` function table.
+///
+/// Resolution order:
+///   1. Test override installed via `ScopedTestFfiApi`.
+///   2. Explicit path from `--tensorstore_gcs_object_store_ffi_lib` or
+///      `OBJECT_STORE_GCS_FFI_LIB` (fails fast if missing or incompatible;
+///      never falls back).
+///   3. Default shared library search (`libobject_store_gcs_ffi.so` /
+///      `.dylib` / `.dll`) and sibling directory of the current module.
+///
+/// Loaded shared libraries are intentionally never unloaded (`dlclose` is
+/// never called) so background Tokio worker threads and `absl::Cord` external
+/// buffer deleters remain valid for process lifetime.
+Result<const ObjectStoreGcsFfiV1*> GetFfiApi();
+
+/// Loads and validates `ObjectStoreGcsFfiV1` from `path`, caching successful
+/// loads process-wide keyed by `path`.
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path);
+
+/// RAII test hook that overrides `GetFfiApi()` for the lifetime of this guard
+/// and restores the previous override on destruction.
+class ScopedTestFfiApi {
+ public:
+  explicit ScopedTestFfiApi(const ObjectStoreGcsFfiV1* api);
+  ~ScopedTestFfiApi();
+
+  ScopedTestFfiApi(const ScopedTestFfiApi&) = delete;
+  ScopedTestFfiApi& operator=(const ScopedTestFfiApi&) = delete;
+
+ private:
+  const ObjectStoreGcsFfiV1* previous_;
+};
+
+}  // namespace internal_gcs_object_store
+}  // namespace tensorstore
+
+#endif  // TENSORSTORE_KVSTORE_GCS_OBJECT_STORE_FFI_LOADER_H_
