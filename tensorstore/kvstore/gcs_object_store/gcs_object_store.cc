@@ -567,13 +567,25 @@ struct DeleteOp : public internal::AtomicReferenceCount<DeleteOp> {
   }
 };
 
+struct ListCancelState
+    : public internal::AtomicReferenceCount<ListCancelState> {
+  FfiOpHandle op;
+  std::atomic<bool> receiver_cancelled{false};
+
+  explicit ListCancelState(const ObjectStoreGcsFfiV1* api) : op(api) {}
+
+  void Cancel() {
+    receiver_cancelled.store(true, std::memory_order_release);
+    op.Cancel();
+  }
+};
+
 struct ListOp : public internal::AtomicReferenceCount<ListOp> {
   internal::IntrusivePtr<GcsObjectStoreKeyValueStore> driver;
   kvstore::ListOptions options;
   ListReceiver receiver;
-  FfiOpHandle op;
+  internal::IntrusivePtr<ListCancelState> cancel_state;
 
-  std::atomic<bool> receiver_cancelled{false};
   std::atomic<bool> range_exhausted{false};
 
   absl::Mutex mutex;
@@ -587,12 +599,8 @@ struct ListOp : public internal::AtomicReferenceCount<ListOp> {
       : driver(std::move(driver)),
         options(std::move(options)),
         receiver(std::move(receiver)),
-        op(this->driver->api()) {}
-
-  void Cancel() {
-    receiver_cancelled.store(true, std::memory_order_release);
-    op.Cancel();
-  }
+        cancel_state(
+            internal::MakeIntrusivePtr<ListCancelState>(this->driver->api())) {}
 
   void ScheduleDrainLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
     if (draining) return;
@@ -619,15 +627,18 @@ struct ListOp : public internal::AtomicReferenceCount<ListOp> {
         }
       }
 
-      if (!receiver_cancelled.load(std::memory_order_acquire)) {
+      if (!cancel_state->receiver_cancelled.load(std::memory_order_acquire)) {
         for (auto& entry : batch) {
-          if (receiver_cancelled.load(std::memory_order_acquire)) break;
+          if (cancel_state->receiver_cancelled.load(
+                  std::memory_order_acquire)) {
+            break;
+          }
           execution::set_value(receiver, std::move(entry));
         }
       }
 
       if (is_done) {
-        if (receiver_cancelled.load(std::memory_order_acquire) ||
+        if (cancel_state->receiver_cancelled.load(std::memory_order_acquire) ||
             (range_exhausted.load(std::memory_order_acquire) &&
              absl::IsCancelled(status)) ||
             status.ok()) {
@@ -644,7 +655,8 @@ struct ListOp : public internal::AtomicReferenceCount<ListOp> {
   static int32_t OnPage(void* user_data, const ObjectStoreGcsListEntry* entries,
                         size_t num_entries) {
     auto* self = static_cast<ListOp*>(user_data);
-    if (self->receiver_cancelled.load(std::memory_order_acquire)) {
+    if (self->cancel_state->receiver_cancelled.load(
+            std::memory_order_acquire)) {
       return 1;
     }
 
@@ -652,7 +664,8 @@ struct ListOp : public internal::AtomicReferenceCount<ListOp> {
     matched.reserve(num_entries);
     bool stop = false;
     for (size_t i = 0; i < num_entries; ++i) {
-      if (self->receiver_cancelled.load(std::memory_order_acquire)) {
+      if (self->cancel_state->receiver_cancelled.load(
+              std::memory_order_acquire)) {
         stop = true;
         break;
       }
@@ -692,7 +705,8 @@ struct ListOp : public internal::AtomicReferenceCount<ListOp> {
       self->ScheduleDrainLocked();
     }
 
-    return (stop || self->receiver_cancelled.load(std::memory_order_acquire))
+    return (stop || self->cancel_state->receiver_cancelled.load(
+                        std::memory_order_acquire))
                ? 1
                : 0;
   }
@@ -723,11 +737,23 @@ struct DeleteRangeState
   bool list_done ABSL_GUARDED_BY(mutex) = false;
   bool finished ABSL_GUARDED_BY(mutex) = false;
   absl::Status error ABSL_GUARDED_BY(mutex);
+  AnyCancelReceiver list_cancel ABSL_GUARDED_BY(mutex);
   FutureCallbackRegistration cancel_registration;
 
   DeleteRangeState(internal::IntrusivePtr<GcsObjectStoreKeyValueStore> driver,
                    Promise<void> promise)
       : driver(std::move(driver)), promise(std::move(promise)) {}
+
+  void CancelList() {
+    AnyCancelReceiver cancel;
+    {
+      absl::MutexLock lock(mutex);
+      cancel = std::move(list_cancel);
+    }
+    if (cancel) {
+      cancel();
+    }
+  }
 
   void EnqueueKey(std::string key) {
     {
@@ -757,6 +783,7 @@ struct DeleteRangeState
   }
 
   void OnDeleteDone(absl::Status status) {
+    bool should_cancel_list = false;
     {
       absl::MutexLock lock(mutex);
       assert(in_flight > 0);
@@ -764,7 +791,11 @@ struct DeleteRangeState
       if (!status.ok() && error.ok()) {
         error = std::move(status);
         pending_keys.clear();
+        should_cancel_list = true;
       }
+    }
+    if (should_cancel_list) {
+      CancelList();
     }
     Pump();
   }
@@ -817,8 +848,12 @@ struct DeleteRangeListReceiver {
   internal::IntrusivePtr<DeleteRangeState> state;
 
   void set_starting(AnyCancelReceiver cancel) {
-    state->cancel_registration =
-        state->promise.ExecuteWhenNotNeeded(std::move(cancel));
+    {
+      absl::MutexLock lock(state->mutex);
+      state->list_cancel = std::move(cancel);
+    }
+    state->cancel_registration = state->promise.ExecuteWhenNotNeeded(
+        [state = state] { state->CancelList(); });
   }
 
   void set_value(ListEntry entry) {
@@ -833,6 +868,10 @@ struct DeleteRangeListReceiver {
 
   void set_stopping() {
     state->cancel_registration.Unregister();
+    {
+      absl::MutexLock lock(state->mutex);
+      state->list_cancel = {};
+    }
     state = {};
   }
 };
@@ -1034,9 +1073,12 @@ void GcsObjectStoreKeyValueStore::ListImpl(kvstore::ListOptions options,
       internal::IntrusivePtr<GcsObjectStoreKeyValueStore>(this),
       std::move(options), std::move(receiver));
 
-  ListOp* raw_ptr = op_state.get();
-  execution::set_starting(op_state->receiver, [raw_ptr] { raw_ptr->Cancel(); });
-  if (op_state->receiver_cancelled.load(std::memory_order_acquire)) {
+  auto cancel_state = op_state->cancel_state;
+  execution::set_starting(
+      op_state->receiver,
+      [cancel_state = std::move(cancel_state)] { cancel_state->Cancel(); });
+  if (op_state->cancel_state->receiver_cancelled.load(
+          std::memory_order_acquire)) {
     execution::set_done(op_state->receiver);
     execution::set_stopping(op_state->receiver);
     return;
@@ -1051,7 +1093,7 @@ void GcsObjectStoreKeyValueStore::ListImpl(kvstore::ListOptions options,
       store_, min_key.empty() ? nullptr : min_key.data(), min_key.size(),
       max_key.empty() ? nullptr : max_key.data(), max_key.size(),
       &ListOp::OnPage, &ListOp::OnDone, op_state.get());
-  op_state->op.SetOp(raw_op);
+  op_state->cancel_state->op.SetOp(raw_op);
 }
 
 Future<const void> GcsObjectStoreKeyValueStore::DeleteRange(KeyRange range) {

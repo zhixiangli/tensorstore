@@ -140,6 +140,8 @@ class InMemoryMockFfi {
     api_.buffer_free = &BufferFree;
   }
 
+  ~InMemoryMockFfi() { JoinWorkerThreads(); }
+
   const ObjectStoreGcsFfiV1* api() const { return &api_; }
 
   void ClearBucket(const std::string& bucket) {
@@ -158,6 +160,28 @@ class InMemoryMockFfi {
   int total_op_cancels() const { return total_op_cancels_.load(); }
   int active_ops() const { return active_ops_.load(); }
   int active_stores() const { return active_stores_.load(); }
+  int last_list_pages_delivered() const {
+    return last_list_pages_delivered_.load();
+  }
+
+  void JoinWorkerThreads() {
+    std::vector<std::thread> threads;
+    {
+      absl::MutexLock lock(mutex_);
+      threads.swap(worker_threads_);
+    }
+    for (auto& t : threads) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+  void WaitForActiveOpsZero() {
+    absl::MutexLock lock(ops_mutex_);
+    auto is_zero = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(ops_mutex_) {
+      return active_ops_.load() == 0;
+    };
+    ops_mutex_.Await(absl::Condition(&is_zero));
+  }
 
   // Hooks for cancellation / blocking tests.
   void SetBlockOps(absl::Notification* started, absl::Notification* release,
@@ -166,6 +190,17 @@ class InMemoryMockFfi {
     block_started_ = started;
     block_release_ = release;
     deliver_value_even_if_cancelled_ = deliver_value_even_if_cancelled;
+  }
+
+  void SetFailDeletes(int32_t status_code) {
+    absl::MutexLock lock(mutex_);
+    fail_delete_status_ = status_code;
+  }
+
+  void SetPauseListAfterFirstPage(bool enabled) {
+    absl::MutexLock lock(mutex_);
+    pause_list_after_first_page_ = enabled;
+    last_list_pages_delivered_.store(0);
   }
 
   static InMemoryMockFfi* active_instance;
@@ -244,26 +279,32 @@ class InMemoryMockFfi {
 
     if (started != nullptr && release != nullptr) {
       auto* op = new MockOpImpl();
-      self->active_ops_.fetch_add(1);
-      std::thread([self, op, started, release, deliver_value, cb, user_data]() {
-        if (!started->HasBeenNotified()) started->Notify();
-        release->WaitForNotification();
-        if (op->cancelled.load() && !deliver_value) {
-          cb(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "cancelled", 9,
-             nullptr);
-        } else {
-          auto* buf = new MockBufferImpl{"late", &self->total_buffers_freed_};
-          self->active_buffers_.fetch_add(1);
-          ObjectStoreGcsReadResult res = {};
-          res.kind = OBJECT_STORE_GCS_READ_RESULT_VALUE;
-          res.has_generation = 1;
-          res.generation = 1;
-          res.data = reinterpret_cast<const uint8_t*>(buf->data.data());
-          res.len = buf->data.size();
-          res.buffer = reinterpret_cast<ObjectStoreGcsBuffer*>(buf);
-          cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
-        }
-      }).detach();
+      {
+        absl::MutexLock lock(self->ops_mutex_);
+        self->active_ops_.fetch_add(1);
+      }
+      absl::MutexLock lock(self->mutex_);
+      self->worker_threads_.emplace_back(
+          [self, op, started, release, deliver_value, cb, user_data]() {
+            if (!started->HasBeenNotified()) started->Notify();
+            release->WaitForNotification();
+            if (op->cancelled.load() && !deliver_value) {
+              cb(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "cancelled", 9,
+                 nullptr);
+            } else {
+              auto* buf =
+                  new MockBufferImpl{"late", &self->total_buffers_freed_};
+              self->active_buffers_.fetch_add(1);
+              ObjectStoreGcsReadResult res = {};
+              res.kind = OBJECT_STORE_GCS_READ_RESULT_VALUE;
+              res.has_generation = 1;
+              res.generation = 1;
+              res.data = reinterpret_cast<const uint8_t*>(buf->data.data());
+              res.len = buf->data.size();
+              res.buffer = reinterpret_cast<ObjectStoreGcsBuffer*>(buf);
+              cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+            }
+          });
       return reinterpret_cast<ObjectStoreGcsOp*>(op);
     }
 
@@ -361,9 +402,14 @@ class InMemoryMockFfi {
 
     if (started != nullptr && release != nullptr) {
       auto* op = new MockOpImpl();
-      self->active_ops_.fetch_add(1);
-      std::thread([self, op, started, release, release_fn, release_ctx, cb,
-                   user_data]() {
+      {
+        absl::MutexLock lock(self->ops_mutex_);
+        self->active_ops_.fetch_add(1);
+      }
+      absl::MutexLock lock(self->mutex_);
+      self->worker_threads_.emplace_back([self, op, started, release,
+                                          release_fn, release_ctx, cb,
+                                          user_data]() {
         if (!started->HasBeenNotified()) started->Notify();
         release->WaitForNotification();
         if (release_fn) {
@@ -379,7 +425,7 @@ class InMemoryMockFfi {
           res.generation = 1;
           cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
         }
-      }).detach();
+      });
       return reinterpret_cast<ObjectStoreGcsOp*>(op);
     }
 
@@ -424,6 +470,15 @@ class InMemoryMockFfi {
       const ObjectStoreGcsWriteOptions* options,
       ObjectStoreGcsDeleteCallback cb, void* user_data) {
     auto* handle = reinterpret_cast<StoreHandle*>(store);
+    auto* self = handle->owner;
+    {
+      absl::MutexLock lock(self->mutex_);
+      if (self->fail_delete_status_ != OBJECT_STORE_GCS_STATUS_OK) {
+        cb(user_data, self->fail_delete_status_, "injected delete error", 21,
+           nullptr);
+        return nullptr;
+      }
+    }
     std::string key_str(key, key_len);
     ObjectStoreGcsWriteOptions opts = *options;
 
@@ -469,24 +524,32 @@ class InMemoryMockFfi {
 
     absl::Notification* started = nullptr;
     absl::Notification* release = nullptr;
+    bool pause_after_first = false;
     {
       absl::MutexLock lock(self->mutex_);
       started = self->block_started_;
       release = self->block_release_;
+      pause_after_first = self->pause_list_after_first_page_;
     }
 
     if (started != nullptr && release != nullptr) {
       auto* op = new MockOpImpl();
-      self->active_ops_.fetch_add(1);
-      std::thread([op, started, release, on_done, user_data]() {
-        if (!started->HasBeenNotified()) started->Notify();
-        release->WaitForNotification();
-        if (op->cancelled.load()) {
-          on_done(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "cancelled", 9);
-        } else {
-          on_done(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0);
-        }
-      }).detach();
+      {
+        absl::MutexLock lock(self->ops_mutex_);
+        self->active_ops_.fetch_add(1);
+      }
+      absl::MutexLock lock(self->mutex_);
+      self->worker_threads_.emplace_back(
+          [op, started, release, on_done, user_data]() {
+            if (!started->HasBeenNotified()) started->Notify();
+            release->WaitForNotification();
+            if (op->cancelled.load()) {
+              on_done(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "cancelled",
+                      9);
+            } else {
+              on_done(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0);
+            }
+          });
       return reinterpret_cast<ObjectStoreGcsOp*>(op);
     }
 
@@ -501,6 +564,45 @@ class InMemoryMockFfi {
         if (!max_str.empty() && k >= max_str) break;
         snapshot.emplace_back(k, static_cast<int64_t>(v.data.size()));
       }
+    }
+
+    if (pause_after_first) {
+      auto* op = new MockOpImpl();
+      {
+        absl::MutexLock lock(self->ops_mutex_);
+        self->active_ops_.fetch_add(1);
+      }
+      absl::MutexLock lock(self->mutex_);
+      self->worker_threads_.emplace_back([self, op, snapshot = std::move(snapshot),
+                                          on_page, on_done, user_data]() {
+        constexpr size_t kPageSize = 2;
+        for (size_t i = 0; i < snapshot.size(); i += kPageSize) {
+          if (i > 0) {
+            // Wait for cancellation from DeleteRange's first delete error.
+            op->cancel_notified.WaitForNotificationWithTimeout(
+                absl::Seconds(5));
+            if (op->cancelled.load()) {
+              on_done(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "cancelled",
+                      9);
+              return;
+            }
+          }
+          size_t count = std::min(kPageSize, snapshot.size() - i);
+          std::vector<ObjectStoreGcsListEntry> page(count);
+          for (size_t j = 0; j < count; ++j) {
+            page[j].key = snapshot[i + j].first.data();
+            page[j].key_len = snapshot[i + j].first.size();
+            page[j].size = snapshot[i + j].second;
+          }
+          self->last_list_pages_delivered_.fetch_add(1);
+          if (on_page(user_data, page.data(), page.size()) != 0) {
+            on_done(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "stopped", 7);
+            return;
+          }
+        }
+        on_done(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0);
+      });
+      return reinterpret_cast<ObjectStoreGcsOp*>(op);
     }
 
     // Deliver in small pages of 2 to exercise pagination.
@@ -539,6 +641,7 @@ class InMemoryMockFfi {
     if (!op) return;
     auto* impl = reinterpret_cast<MockOpImpl*>(op);
     if (active_instance) {
+      absl::MutexLock lock(active_instance->ops_mutex_);
       active_instance->active_ops_.fetch_sub(1);
     }
     delete impl;
@@ -558,18 +661,24 @@ class InMemoryMockFfi {
 
   ObjectStoreGcsFfiV1 api_ = {};
   absl::Mutex mutex_;
+  absl::Mutex ops_mutex_;
   std::map<std::string, std::shared_ptr<BucketState>> buckets_
       ABSL_GUARDED_BY(mutex_);
   CapturedOpenConfig last_open_config_ ABSL_GUARDED_BY(mutex_);
   absl::Notification* block_started_ ABSL_GUARDED_BY(mutex_) = nullptr;
   absl::Notification* block_release_ ABSL_GUARDED_BY(mutex_) = nullptr;
   bool deliver_value_even_if_cancelled_ ABSL_GUARDED_BY(mutex_) = false;
+  int32_t fail_delete_status_ ABSL_GUARDED_BY(mutex_) =
+      OBJECT_STORE_GCS_STATUS_OK;
+  bool pause_list_after_first_page_ ABSL_GUARDED_BY(mutex_) = false;
+  std::vector<std::thread> worker_threads_ ABSL_GUARDED_BY(mutex_);
   std::atomic<int> active_buffers_{0};
   std::atomic<int> total_buffers_freed_{0};
   std::atomic<int> total_write_releases_{0};
   std::atomic<int> total_op_cancels_{0};
   std::atomic<int> active_ops_{0};
   std::atomic<int> active_stores_{0};
+  std::atomic<int> last_list_pages_delivered_{0};
 };
 
 InMemoryMockFfi* InMemoryMockFfi::active_instance = nullptr;
@@ -845,11 +954,13 @@ TEST(GcsObjectStoreTest, CancellationAndDestroySafety) {
     }
     EXPECT_GT(mock.total_op_cancels(), cancels_before);
     release.Notify();
-    absl::SleepFor(absl::Milliseconds(50));
+    mock.JoinWorkerThreads();
+    mock.WaitForActiveOpsZero();
     mock.SetBlockOps(nullptr, nullptr);
   }
   EXPECT_EQ(mock.total_buffers_freed(), buffers_freed_before + 1);
   EXPECT_EQ(mock.active_buffers(), 0);
+  EXPECT_EQ(mock.active_ops(), 0);
 
   // 2. Blocked Write cancelled by dropping Future (verifies release_fn runs
   // exactly once).
@@ -866,10 +977,12 @@ TEST(GcsObjectStoreTest, CancellationAndDestroySafety) {
     }
     EXPECT_GT(mock.total_op_cancels(), cancels_before_write);
     release.Notify();
-    absl::SleepFor(absl::Milliseconds(50));
+    mock.JoinWorkerThreads();
+    mock.WaitForActiveOpsZero();
     mock.SetBlockOps(nullptr, nullptr);
   }
   EXPECT_EQ(mock.total_write_releases(), write_releases_before + 1);
+  EXPECT_EQ(mock.active_ops(), 0);
 
   // 3. Blocked List cancelled via receiver cancel callback.
   const int cancels_before_list = mock.total_op_cancels();
@@ -916,11 +1029,47 @@ TEST(GcsObjectStoreTest, CancellationAndDestroySafety) {
     EXPECT_GT(mock.total_op_cancels(), cancels_before_list);
     release.Notify();
     stopped.WaitForNotification();
+    mock.JoinWorkerThreads();
+    mock.WaitForActiveOpsZero();
     mock.SetBlockOps(nullptr, nullptr);
   }
 
-  // Verify no buffers leaked.
+  // Verify no buffers or ops leaked.
   EXPECT_EQ(mock.active_buffers(), 0);
+  EXPECT_EQ(mock.active_ops(), 0);
+}
+
+TEST(GcsObjectStoreTest, DeleteRangeCancelsListOnFirstDeleteError) {
+  auto& mock = GetGlobalMock();
+  ScopedTestFfiApi guard(mock.api());
+  mock.ClearBucket("delrange-err-bucket");
+
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store, kvstore::Open({{"driver", "gcs_object_store"},
+                                 {"bucket", "delrange-err-bucket"}})
+                      .result());
+
+  for (int i = 0; i < 6; ++i) {
+    TENSORSTORE_ASSERT_OK(
+        kvstore::Write(store, absl::StrCat("k/", i), absl::Cord("v")).result());
+  }
+
+  const int cancels_before = mock.total_op_cancels();
+  mock.SetFailDeletes(OBJECT_STORE_GCS_STATUS_PERMISSION_DENIED);
+  mock.SetPauseListAfterFirstPage(true);
+
+  auto status = kvstore::DeleteRange(store, KeyRange::Prefix("k/")).status();
+
+  mock.JoinWorkerThreads();
+  mock.WaitForActiveOpsZero();
+  const int pages_delivered = mock.last_list_pages_delivered();
+  mock.SetPauseListAfterFirstPage(false);
+  mock.SetFailDeletes(OBJECT_STORE_GCS_STATUS_OK);
+
+  EXPECT_THAT(status, StatusIs(absl::StatusCode::kPermissionDenied));
+  EXPECT_GT(mock.total_op_cancels(), cancels_before);
+  EXPECT_EQ(pages_delivered, 1);
+  EXPECT_EQ(mock.active_ops(), 0);
 }
 
 TEST(GcsObjectStoreTest, MissingLibraryError) {
