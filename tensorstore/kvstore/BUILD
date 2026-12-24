@@ -9,6 +9,7 @@ DRIVER_DOCS = [
     "file",
     "gcs",
     "gcs_grpc",
+    "gcs_object_store",
     "http",
     "kvstack",
     "memory",

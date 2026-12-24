@@ -1,0 +1,107 @@
+$schema: http://json-schema.org/draft-07/schema#
+$id: kvstore/gcs_object_store
+title: Read/write access to Google Cloud Storage (GCS) via object-store-gcs FFI.
+description: JSON specification of the key-value store.
+allOf:
+- $ref: KvStore
+- type: object
+  properties:
+    driver:
+      const: gcs_object_store
+    bucket:
+      type: string
+      title: Google Cloud Storage bucket to use.
+      description: |
+        The Google Cloud account that is used must have appropriate permissions
+        on the bucket.  If the bucket has `Requester Pays
+        <https://cloud.google.com/storage/docs/requester-pays>`__
+        enabled, either additional permissions are required or a separate
+        billing project must be specified using `Context.gcs_user_project`.
+    endpoint:
+      type: string
+      title: Custom endpoint URL to use for Google Cloud Storage requests.
+      description: |
+        Must start with :literal:`http://` or :literal:`https://` and must not
+        contain userinfo.  When unset, the backend inherits
+        :envvar:`STORAGE_EMULATOR_HOST`, :envvar:`GOOGLE_BASE_URL`, or the
+        default Google Cloud Storage endpoint.
+      examples:
+      - "http://localhost:8080"
+      - "https://storage.googleapis.com"
+    read_mode:
+      type: string
+      enum:
+      - "auto"
+      - "bidi"
+      - "http"
+      title: Data-plane read mode selection.
+      description: |
+        Selects the read transport used by ``object-store-gcs``:
+
+        - When omitted, inherits the backend default (or environment override).
+        - :json:`"auto"`: Automatically selects the best transport.
+        - :json:`"bidi"`: Forces bidirectional gRPC reads.
+        - :json:`"http"`: Forces HTTP/JSON reads.
+    num_channels:
+      type: integer
+      minimum: 0
+      title: Number of gRPC channels to use.
+      description: |
+        When unset or :json:`0`, inherits the backend default.
+    timeout:
+      type: string
+      title: Per-attempt request timeout.
+      description: |
+        Specified as a duration string, e.g. :json:`"5s"`.  When unset or
+        :json:`"0s"`, inherits the backend default.
+    gcs_user_project:
+      $ref: ContextResource
+      description: |-
+        Specifies or references a previously defined
+        `Context.gcs_user_project`.
+    gcs_request_retries:
+      $ref: ContextResource
+      description: |-
+        Specifies or references a previously defined
+        `Context.gcs_request_retries`.
+    data_copy_concurrency:
+      $ref: ContextResource
+      description: |-
+        Specifies or references a previously defined
+        `Context.data_copy_concurrency`.
+  required:
+  - bucket
+definitions:
+  url:
+    $id: KvStoreUrl/gcs_object_store
+    type: string
+    allOf:
+    - $ref: KvStoreUrl
+    - type: string
+    title: |
+      :literal:`gcs_object_store://` KvStore URL scheme
+    description: |
+      Google Cloud Storage key-value stores accessed via ``object-store-gcs``
+      may be specified using the :file:`gcs_object_store://{bucket}/{path}` URL
+      syntax.
+
+      .. admonition:: Examples
+         :class: example
+
+         .. list-table::
+            :header-rows: 1
+            :widths: auto
+
+            * - URL representation
+              - JSON representation
+            * - ``"gcs_object_store://my-bucket"``
+              - .. code-block:: json
+
+                   {"driver": "gcs_object_store",
+                    "bucket": "my-bucket"}
+            * - ``"gcs_object_store://my-bucket/path/to/dataset"``
+              - .. code-block:: json
+
+                   {"driver": "gcs_object_store",
+                    "bucket": "my-bucket",
+                    "path": "path/to/dataset"}
