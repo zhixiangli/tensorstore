@@ -911,7 +911,7 @@ TEST(GcsObjectStoreFfiE2eTest, OcdbtConcurrentWrites) {
 TEST(GcsObjectStoreFfiE2eTest, CoexistenceWithGcsGrpc) {
   REQUIRE_FFI_LIB_OR_SKIP();
   auto grpc_store = OpenGcsGrpcStore("coexistence/");
-  auto obj_store = OpenObjectStore("http", "coexistence/");
+  auto obj_store = OpenObjectStore("auto", "coexistence/");
 
   // Write with gcs_grpc, read with gcs_object_store.
   const absl::Cord from_grpc("written-by-gcs-grpc-payload");
