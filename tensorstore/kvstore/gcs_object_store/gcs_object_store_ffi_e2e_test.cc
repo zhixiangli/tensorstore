@@ -1020,11 +1020,12 @@ TEST(GcsObjectStoreFfiE2eTest, StrictAfterCachedRead) {
   }
 
   // 4. Re-warm cache to v2, then externally overwrite to v3; finite
-  //    staleness_bound (even older than v2's validation time) MUST bypass
-  //    stale v2 cache, validate live, return v3, and advance stamp.time.
+  //    staleness_bound strictly older than v2's cached validation time MUST
+  //    still bypass the stale v2 cache (only InfinitePast caches), validate
+  //    live, return v3, and advance stamp.time.
   auto [after_warm_v2, cached_v2] =
       warm_and_verify_cache(written_v2.generation, "v2-", "cond");
-  (void)cached_v2;
+  (void)after_warm_v2;
   TENSORSTORE_ASSERT_OK_AND_ASSIGN(
       auto written_v3,
       kvstore::Write(writer, "k", absl::Cord("v3-finite-bound!!")).result());
@@ -1033,7 +1034,8 @@ TEST(GcsObjectStoreFfiE2eTest, StrictAfterCachedRead) {
     absl::SleepFor(absl::Milliseconds(25));
     const absl::Time before_finite = absl::Now();
     kvstore::ReadOptions finite_opts;
-    finite_opts.staleness_bound = after_warm_v2;
+    finite_opts.staleness_bound = cached_v2.stamp.time - absl::Seconds(1);
+    ASSERT_LT(finite_opts.staleness_bound, cached_v2.stamp.time);
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(
         auto res, kvstore::Read(reader, "k", finite_opts).result());
     EXPECT_EQ(res.value, absl::Cord("v3-finite-bound!!"));
