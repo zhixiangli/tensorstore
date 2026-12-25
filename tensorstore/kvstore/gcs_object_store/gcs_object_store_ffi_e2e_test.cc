@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -44,15 +45,18 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include <nlohmann/json.hpp>
 #include "tensorstore/internal/env.h"
 #include "tensorstore/internal/global_initializer.h"
 #include "tensorstore/kvstore/batch_util.h"
+#include "tensorstore/kvstore/byte_range.h"
 #include "tensorstore/kvstore/gcs/gcs_testbench.h"
 #include "tensorstore/kvstore/key_range.h"
 #include "tensorstore/kvstore/kvstore.h"
 #include "tensorstore/kvstore/operations.h"
+#include "tensorstore/kvstore/read_result.h"
 #include "tensorstore/kvstore/test_matchers.h"
 #include "tensorstore/kvstore/test_util.h"
 #include "tensorstore/util/status_testutil.h"
@@ -747,6 +751,7 @@ E2eFixture& GetFixture() {
 
 class E2eTestEnvironment : public ::testing::Environment {
  public:
+  void SetUp() override { ::signal(SIGPIPE, SIG_IGN); }
   void TearDown() override { GetFixture().TearDown(); }
 };
 
@@ -930,6 +935,224 @@ TEST(GcsObjectStoreFfiE2eTest, FreshReadAfterExternalOverwrite) {
   TENSORSTORE_ASSERT_OK(kvstore::Delete(writer, "k"));
   EXPECT_THAT(kvstore::Read(reader, "k").result(),
               MatchesKvsReadResultNotFound());
+}
+
+TEST(GcsObjectStoreFfiE2eTest, StrictAfterCachedRead) {
+  REQUIRE_FFI_LIB_OR_SKIP();
+  auto writer = OpenGcsGrpcStore("strict_after_cached/");
+  auto reader = OpenObjectStore("bidi", "strict_after_cached/");
+
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written_v1,
+      kvstore::Write(writer, "k", absl::Cord("old-value-payload")).result());
+
+  // 1. First unconditional nonempty InfinitePast read warms the descriptor and
+  //    records the original validation timestamp.
+  kvstore::ReadOptions warm_opts;
+  warm_opts.staleness_bound = absl::InfinitePast();
+  warm_opts.byte_range = {0, 3};
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto warm, kvstore::Read(reader, "k", warm_opts).result());
+  const absl::Time after_warm = absl::Now();
+  EXPECT_EQ(warm.value, absl::Cord("old"));
+  EXPECT_EQ(warm.stamp.generation, written_v1.generation);
+  EXPECT_NE(warm.stamp.time, absl::InfinitePast());
+
+  absl::SleepFor(absl::Milliseconds(25));
+  const absl::Time before_cached = absl::Now();
+
+  // 2. Subsequent unconditional nonempty InfinitePast reads reuse the warm
+  //    cache and preserve the original validation timestamp without advancing.
+  kvstore::ReadOptions cached_opts;
+  cached_opts.staleness_bound = absl::InfinitePast();
+  cached_opts.byte_range = {4, 9};
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto cached, kvstore::Read(reader, "k", cached_opts).result());
+  EXPECT_EQ(cached.value, absl::Cord("value"));
+  EXPECT_EQ(cached.stamp.generation, written_v1.generation);
+  EXPECT_LE(cached.stamp.time, after_warm);
+  EXPECT_LT(cached.stamp.time, before_cached);
+
+  absl::SleepFor(absl::Milliseconds(25));
+  cached_opts.byte_range = {10, 17};
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto cached2, kvstore::Read(reader, "k", cached_opts).result());
+  EXPECT_EQ(cached2.value, absl::Cord("payload"));
+  EXPECT_EQ(cached2.stamp.generation, written_v1.generation);
+  EXPECT_EQ(cached2.stamp.time, cached.stamp.time);
+
+  // Externally overwrite the key with a new generation.
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written_v2,
+      kvstore::Write(writer, "k", absl::Cord("new-value-updated")).result());
+  ASSERT_NE(written_v2.generation, written_v1.generation);
+
+  // 3. 0-byte InfinitePast probe must NOT reuse cache — must validate live.
+  {
+    kvstore::ReadOptions empty_probe;
+    empty_probe.staleness_bound = absl::InfinitePast();
+    empty_probe.byte_range = {0, 0};
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+        auto probed, kvstore::Read(reader, "k", empty_probe).result());
+    EXPECT_EQ(probed.state, kvstore::ReadResult::kValue);
+    EXPECT_EQ(probed.value, absl::Cord());
+    EXPECT_EQ(probed.stamp.generation, written_v2.generation);
+    EXPECT_GT(probed.stamp.time, after_warm);
+  }
+
+  // 4. Conditional InfinitePast read (if_equal = old gen) must validate live
+  //    and abort instead of serving stale cached bytes.
+  {
+    kvstore::ReadOptions cond_eq;
+    cond_eq.staleness_bound = absl::InfinitePast();
+    cond_eq.generation_conditions.if_equal = written_v1.generation;
+    cond_eq.byte_range = {0, 3};
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+        auto res, kvstore::Read(reader, "k", cond_eq).result());
+    EXPECT_EQ(res.state, kvstore::ReadResult::kUnspecified);
+  }
+
+  // 5. Conditional InfinitePast read (if_not_equal = old gen) must validate
+  //    live and return the updated value.
+  {
+    kvstore::ReadOptions cond_neq;
+    cond_neq.staleness_bound = absl::InfinitePast();
+    cond_neq.generation_conditions.if_not_equal = written_v1.generation;
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+        auto res, kvstore::Read(reader, "k", cond_neq).result());
+    EXPECT_EQ(res.state, kvstore::ReadResult::kValue);
+    EXPECT_EQ(res.value, absl::Cord("new-value-updated"));
+    EXPECT_EQ(res.stamp.generation, written_v2.generation);
+  }
+
+  // 6. Finite staleness_bound must validate live (only InfinitePast caches).
+  {
+    kvstore::ReadOptions finite_opts;
+    finite_opts.staleness_bound = warm.stamp.time;
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+        auto res, kvstore::Read(reader, "k", finite_opts).result());
+    EXPECT_EQ(res.value, absl::Cord("new-value-updated"));
+    EXPECT_EQ(res.stamp.generation, written_v2.generation);
+  }
+
+  // 7. Default strict read after external delete must observe NotFound.
+  TENSORSTORE_ASSERT_OK(kvstore::Delete(writer, "k"));
+  EXPECT_THAT(kvstore::Read(reader, "k").result(),
+              MatchesKvsReadResultNotFound());
+}
+
+TEST(GcsObjectStoreFfiE2eTest, RawKeysSuffixAndEmptyRanges) {
+  REQUIRE_FFI_LIB_OR_SKIP();
+  for (std::string_view mode : {"auto", "bidi", "http"}) {
+    SCOPED_TRACE(mode);
+    const std::string prefix = absl::StrCat("raw_ranges_", mode, "/");
+    auto store = OpenObjectStore(mode, prefix);
+
+    // Raw keys that would be normalized or rejected by canonical Path::parse.
+    const std::vector<std::string> raw_keys = {
+        "a//b",
+        "trailing/",
+        "a%2Fb",
+        "with space/file.bin",
+    };
+    const absl::Cord payload("0123456789abcdef");
+    for (const auto& k : raw_keys) {
+      SCOPED_TRACE(k);
+      TENSORSTORE_ASSERT_OK(kvstore::Write(store, k, payload));
+      EXPECT_THAT(kvstore::Read(store, k).result(),
+                  MatchesKvsReadResult(payload));
+
+      // Suffix length (last 5 bytes) and exact-size suffix length (16 bytes).
+      kvstore::ReadOptions suffix_opts;
+      suffix_opts.byte_range =
+          tensorstore::OptionalByteRangeRequest::SuffixLength(5);
+      EXPECT_THAT(kvstore::Read(store, k, suffix_opts).result(),
+                  MatchesKvsReadResult(absl::Cord("bcdef")));
+
+      suffix_opts.byte_range =
+          tensorstore::OptionalByteRangeRequest::SuffixLength(payload.size());
+      EXPECT_THAT(kvstore::Read(store, k, suffix_opts).result(),
+                  MatchesKvsReadResult(payload));
+
+      // Suffix length exceeding object size must fail with kOutOfRange (no
+      // clamping). StorageTestbench's HTTP endpoint emits a malformed negative
+      // Content-Range header for `bytes=-1024` > size, so verify on auto/bidi
+      // here (HTTP suffix overflow is covered in Rust unit tests).
+      if (mode != "http") {
+        suffix_opts.byte_range =
+            tensorstore::OptionalByteRangeRequest::SuffixLength(1024);
+        EXPECT_THAT(kvstore::Read(store, k, suffix_opts).result(),
+                    tensorstore::StatusIs(absl::StatusCode::kOutOfRange));
+      }
+
+      // Suffix from offset 10 to EOF, at EOF (empty), and past EOF (OOB).
+      suffix_opts.byte_range =
+          tensorstore::OptionalByteRangeRequest::Suffix(10);
+      EXPECT_THAT(kvstore::Read(store, k, suffix_opts).result(),
+                  MatchesKvsReadResult(absl::Cord("abcdef")));
+
+      suffix_opts.byte_range =
+          tensorstore::OptionalByteRangeRequest::Suffix(payload.size());
+      EXPECT_THAT(kvstore::Read(store, k, suffix_opts).result(),
+                  MatchesKvsReadResult(absl::Cord()));
+
+      suffix_opts.byte_range =
+          tensorstore::OptionalByteRangeRequest::Suffix(payload.size() + 1);
+      EXPECT_THAT(kvstore::Read(store, k, suffix_opts).result(),
+                  tensorstore::StatusIs(absl::StatusCode::kOutOfRange));
+
+      // 0-byte bounded probes at start and EOF.
+      kvstore::ReadOptions zero_opts;
+      zero_opts.byte_range = {0, 0};
+      EXPECT_THAT(kvstore::Read(store, k, zero_opts).result(),
+                  MatchesKvsReadResult(absl::Cord()));
+      zero_opts.byte_range = {static_cast<int64_t>(payload.size()),
+                              static_cast<int64_t>(payload.size())};
+      EXPECT_THAT(kvstore::Read(store, k, zero_opts).result(),
+                  MatchesKvsReadResult(absl::Cord()));
+
+      // Out-of-range bounded request does NOT clamp (returns kOutOfRange).
+      kvstore::ReadOptions oob_opts;
+      oob_opts.byte_range = {0, static_cast<int64_t>(payload.size()) + 4};
+      EXPECT_THAT(kvstore::Read(store, k, oob_opts).result(),
+                  tensorstore::StatusIs(absl::StatusCode::kOutOfRange));
+
+      // Delete key to release its pooled BidiReadObject stream before opening
+      // the next key (StorageTestbench's Python gRPC server has a small fixed
+      // worker pool).
+      TENSORSTORE_ASSERT_OK(kvstore::Delete(store, k));
+    }
+
+    // Top-level leading-slash raw key without driver path prefix.
+    // (Werkzeug in StorageTestbench issues an HTTP 308 redirect on
+    // `/o/%2F...`, so verify via auto/bidi here; Rust unit tests cover HTTP.)
+    if (mode != "http") {
+      auto root_store = OpenObjectStore(mode);
+      const std::string leading_key = absl::StrCat("/leading_", mode, "_key");
+      TENSORSTORE_ASSERT_OK(kvstore::Write(root_store, leading_key, payload));
+      EXPECT_THAT(kvstore::Read(root_store, leading_key).result(),
+                  MatchesKvsReadResult(payload));
+      TENSORSTORE_ASSERT_OK(kvstore::Delete(root_store, leading_key));
+    }
+
+    // Empty 0-byte object handling across full, [0, 0), and suffix overflow.
+    TENSORSTORE_ASSERT_OK(kvstore::Write(store, "empty_obj", absl::Cord()));
+    EXPECT_THAT(kvstore::Read(store, "empty_obj").result(),
+                MatchesKvsReadResult(absl::Cord()));
+    {
+      kvstore::ReadOptions opts;
+      opts.byte_range = {0, 0};
+      EXPECT_THAT(kvstore::Read(store, "empty_obj", opts).result(),
+                  MatchesKvsReadResult(absl::Cord()));
+      if (mode != "http") {
+        opts.byte_range =
+            tensorstore::OptionalByteRangeRequest::SuffixLength(16);
+        EXPECT_THAT(kvstore::Read(store, "empty_obj", opts).result(),
+                    tensorstore::StatusIs(absl::StatusCode::kOutOfRange));
+      }
+    }
+    TENSORSTORE_ASSERT_OK(kvstore::Delete(store, "empty_obj"));
+  }
 }
 
 TEST(GcsObjectStoreFfiE2eTest, CoexistenceWithGcsGrpc) {
