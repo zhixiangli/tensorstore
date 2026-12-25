@@ -156,6 +156,7 @@ class InMemoryMockFfi {
     return last_open_config_;
   }
 
+  int total_store_opens() const { return total_store_opens_.load(); }
   int cacheable_reads() const { return cacheable_reads_.load(); }
   int active_buffers() const { return active_buffers_.load(); }
   int total_buffers_freed() const { return total_buffers_freed_.load(); }
@@ -247,6 +248,7 @@ class InMemoryMockFfi {
 
     auto bucket = self->GetOrCreateBucket(cap.bucket);
     auto* handle = new StoreHandle{self, std::move(bucket)};
+    self->total_store_opens_.fetch_add(1);
     self->active_stores_.fetch_add(1);
     cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0,
        reinterpret_cast<ObjectStoreGcsStore*>(handle));
@@ -692,6 +694,7 @@ class InMemoryMockFfi {
   std::atomic<int> total_op_cancels_{0};
   std::atomic<int> active_ops_{0};
   std::atomic<int> active_stores_{0};
+  std::atomic<int> total_store_opens_{0};
   std::atomic<int> last_list_pages_delivered_{0};
 };
 
@@ -874,6 +877,83 @@ TEST(GcsObjectStoreTest, CredentialsForwarding) {
                          {"base", {{"type", "google_default"}}}}}}}})
           .result(),
       StatusIs(absl::StatusCode::kUnimplemented));
+
+  // Explicit empty credentials must fail before calling store_open (never
+  // silently fall back to ambient ADC).
+  const int opens_before = mock.total_store_opens();
+  EXPECT_THAT(
+      kvstore::Open({{"driver", "gcs_object_store"},
+                     {"bucket", "cred-bucket"},
+                     {"context",
+                      {{"experimental_gcs_grpc_credentials",
+                        {{"type", "access_token"}, {"access_token", ""}}}}}})
+          .result(),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      kvstore::Open({{"driver", "gcs_object_store"},
+                     {"bucket", "cred-bucket"},
+                     {"context",
+                      {{"experimental_gcs_grpc_credentials",
+                        {{"type", "service_account"}, {"path", ""}}}}}})
+          .result(),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      kvstore::Open({{"driver", "gcs_object_store"},
+                     {"bucket", "cred-bucket"},
+                     {"context",
+                      {{"experimental_gcs_grpc_credentials",
+                        {{"type", "external_account"}, {"path", ""}}}}}})
+          .result(),
+      StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_EQ(mock.total_store_opens(), opens_before);
+}
+
+TEST(GcsObjectStoreTest, ReadAbortedWithZeroGeneration) {
+  auto& mock = GetGlobalMock();
+  static const ObjectStoreGcsFfiV1 kAbortedGen0Api = [&] {
+    auto api = *mock.api();
+    api.read = [](ObjectStoreGcsStore*, const char*, size_t,
+                  const ObjectStoreGcsReadOptions*,
+                  ObjectStoreGcsReadCallback cb,
+                  void* user_data) -> ObjectStoreGcsOp* {
+      ObjectStoreGcsReadResult res = {};
+      res.kind = OBJECT_STORE_GCS_READ_RESULT_ABORTED;
+      res.has_generation = 1;
+      res.generation = 0;
+      cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+      return nullptr;
+    };
+    return api;
+  }();
+
+  ScopedTestFfiApi guard(&kAbortedGen0Api);
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store, kvstore::Open({{"driver", "gcs_object_store"},
+                                 {"bucket", "aborted-gen0-bucket"}})
+                      .result());
+
+  // Unset if_equal + if_not_equal == NoValue -> Missing.
+  {
+    kvstore::ReadOptions options;
+    options.generation_conditions.if_not_equal = StorageGeneration::NoValue();
+    EXPECT_THAT(kvstore::Read(store, "k", options).result(),
+                MatchesKvsReadResultNotFound());
+  }
+
+  // Other precondition combinations still reject generation 0 as kInternal.
+  {
+    kvstore::ReadOptions options;
+    options.generation_conditions.if_equal = StorageGeneration::FromUint64(5);
+    EXPECT_THAT(kvstore::Read(store, "k", options).result(),
+                StatusIs(absl::StatusCode::kInternal));
+  }
+  {
+    kvstore::ReadOptions options;
+    options.generation_conditions.if_not_equal =
+        StorageGeneration::FromUint64(5);
+    EXPECT_THAT(kvstore::Read(store, "k", options).result(),
+                StatusIs(absl::StatusCode::kInternal));
+  }
 }
 
 TEST(GcsObjectStoreTest, CacheableReadDoesNotClaimFreshValidation) {
@@ -1179,15 +1259,29 @@ TEST(GcsObjectStoreTest, DeleteRangeCancelsListOnFirstDeleteError) {
 }
 
 TEST(GcsObjectStoreTest, MissingLibraryError) {
+  struct ScopedEnvGuard {
+    explicit ScopedEnvGuard(const char* name)
+        : name(name), previous(tensorstore::internal::GetEnv(name)) {}
+    ~ScopedEnvGuard() {
+      if (previous.has_value()) {
+        tensorstore::internal::SetEnv(name, previous->c_str());
+      } else {
+        tensorstore::internal::UnsetEnv(name);
+      }
+    }
+    const char* name;
+    std::optional<std::string> previous;
+  };
+
   // No mock installed; point env var to a nonexistent shared library.
   ScopedTestFfiApi guard(nullptr);
+  ScopedEnvGuard env_guard("OBJECT_STORE_GCS_FFI_LIB");
   tensorstore::internal::SetEnv("OBJECT_STORE_GCS_FFI_LIB",
                                 "/nonexistent/libobject_store_gcs_ffi.so");
   auto result =
       kvstore::Open(
           {{"driver", "gcs_object_store"}, {"bucket", "my-test-bucket"}})
           .result();
-  tensorstore::internal::UnsetEnv("OBJECT_STORE_GCS_FFI_LIB");
   EXPECT_THAT(result, StatusIs(absl::StatusCode::kFailedPrecondition,
                                HasSubstr("OBJECT_STORE_GCS_FFI_LIB")));
 }

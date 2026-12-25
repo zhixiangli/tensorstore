@@ -424,16 +424,20 @@ Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path) {
   return LoadFfiApiFromPathInternal(path).result;
 }
 
-Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
-    const std::vector<std::string_view>& paths) {
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromLabeledSearchPaths(
+    const std::vector<LabeledSearchPath>& paths) {
   if (paths.empty()) {
     return absl::InvalidArgumentError(
         "object_store_gcs FFI library search path list must not be empty");
   }
-  std::vector<absl::Status> open_errors;
+  struct OpenError {
+    std::string_view label;
+    absl::Status status;
+  };
+  std::vector<OpenError> open_errors;
   open_errors.reserve(paths.size());
-  for (std::string_view candidate : paths) {
-    LoadAttempt attempt = LoadFfiApiFromPathInternal(candidate);
+  for (const LabeledSearchPath& candidate : paths) {
+    LoadAttempt attempt = LoadFfiApiFromPathInternal(candidate.path);
     if (attempt.result.ok()) {
       return attempt.result;
     }
@@ -442,29 +446,45 @@ Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
     if (attempt.library_opened) {
       return attempt.result;
     }
-    open_errors.push_back(attempt.result.status());
+    open_errors.push_back({candidate.label, attempt.result.status()});
   }
   if (open_errors.size() == 1) {
-    return open_errors.front();
+    return open_errors.front().status;
   }
-  if (open_errors.size() == 2) {
+  const auto format_entry = [](const OpenError& err) -> std::string {
+    if (err.label.empty()) {
+      return std::string(err.status.message());
+    }
+    return absl::StrFormat("%s (%s)", err.label, err.status.message());
+  };
+  if (open_errors.size() == 2 && !open_errors[0].label.empty() &&
+      !open_errors[1].label.empty()) {
     return absl::FailedPreconditionError(absl::StrFormat(
-        "Unable to load object_store_gcs FFI library from default search (%s) "
-        "or sibling path (%s). Set %s or "
+        "Unable to load object_store_gcs FFI library from %s or %s. Set %s or "
         "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
-        open_errors[0].message(), open_errors[1].message(), kEnvVarName,
+        format_entry(open_errors[0]), format_entry(open_errors[1]), kEnvVarName,
         kDefaultLibraryName));
   }
   std::string joined;
   for (size_t i = 0; i < open_errors.size(); ++i) {
     if (i > 0) joined += "; ";
-    joined += std::string(open_errors[i].message());
+    joined += format_entry(open_errors[i]);
   }
   return absl::FailedPreconditionError(absl::StrFormat(
       "Unable to load object_store_gcs FFI library from %zu search paths "
       "(%s). Set %s or --tensorstore_gcs_object_store_ffi_lib to the path of "
       "%s.",
       open_errors.size(), joined, kEnvVarName, kDefaultLibraryName));
+}
+
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
+    const std::vector<std::string_view>& paths) {
+  std::vector<LabeledSearchPath> candidates;
+  candidates.reserve(paths.size());
+  for (std::string_view path : paths) {
+    candidates.push_back({/*label=*/"", path});
+  }
+  return LoadFfiApiFromLabeledSearchPaths(candidates);
 }
 
 Result<const ObjectStoreGcsFfiV1*> GetFfiApi() {
@@ -493,23 +513,24 @@ Result<const ObjectStoreGcsFfiV1*> GetFfiApi() {
   // Priority 3: Optional shared Python wheel hint.
   // Priority 4: Default shared library search, then sibling directory of the
   // current module.
-  std::vector<std::string_view> candidates;
-  const auto push_unique = [&](std::string_view candidate) {
+  std::vector<LabeledSearchPath> candidates;
+  const auto push_unique = [&](std::string_view label,
+                               std::string_view candidate) {
     if (candidate.empty()) return;
-    for (std::string_view existing : candidates) {
-      if (existing == candidate) return;
+    for (const LabeledSearchPath& existing : candidates) {
+      if (existing.path == candidate) return;
     }
-    candidates.push_back(candidate);
+    candidates.push_back({label, candidate});
   };
   if (python_hint.has_value()) {
-    push_unique(*python_hint);
+    push_unique("python package hint", *python_hint);
   }
-  push_unique(kDefaultLibraryName);
+  push_unique("default search", kDefaultLibraryName);
   std::optional<std::string> sibling = GetSiblingLibraryPath();
   if (sibling.has_value()) {
-    push_unique(*sibling);
+    push_unique("sibling path", *sibling);
   }
-  return LoadFfiApiFromSearchPaths(candidates);
+  return LoadFfiApiFromLabeledSearchPaths(candidates);
 }
 
 void RegisterPythonPackageLibraryHint(std::string_view path) {

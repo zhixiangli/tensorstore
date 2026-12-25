@@ -1976,11 +1976,13 @@ void RegisterKvStoreBindings(pybind11::module m, Executor defer) {
             }
           }
         } catch (py::error_already_set& e) {
-          if (e.matches(PyExc_ImportError) || e.matches(PyExc_OSError) ||
-              e.matches(PyExc_AttributeError) || e.matches(PyExc_TypeError)) {
+          if (e.matches(PyExc_Exception)) {
+            PyErr_Clear();
             return;
           }
           throw;
+        } catch (const py::cast_error&) {
+          return;
         }
       },
       py::arg("path") = std::nullopt);

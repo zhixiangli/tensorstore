@@ -71,6 +71,9 @@ using ::tensorstore::internal_gcs_object_store::EncodeGenerationPrecondition;
 using ::tensorstore::internal_gcs_object_store::FfiStatusToAbslStatus;
 using ::tensorstore::internal_gcs_object_store::GetFfiApi;
 using ::tensorstore::internal_gcs_object_store::HasCachedRead;
+using ::tensorstore::internal_gcs_object_store::LabeledSearchPath;
+using ::tensorstore::internal_gcs_object_store::
+    LoadFfiApiFromLabeledSearchPaths;
 using ::tensorstore::internal_gcs_object_store::LoadFfiApiFromPath;
 using ::tensorstore::internal_gcs_object_store::LoadFfiApiFromSearchPaths;
 using ::tensorstore::internal_gcs_object_store::
@@ -81,6 +84,7 @@ using ::tensorstore::internal_gcs_object_store::ValidateByteRangeRequest;
 using ::testing::AllOf;
 using ::testing::AnyOf;
 using ::testing::HasSubstr;
+using ::testing::Not;
 
 class ScopedEnvVar {
  public:
@@ -342,6 +346,32 @@ TEST(FfiLoaderTest, MalformedTailRejected) {
           {"/nonexistent/primary_missing.so", valid_path}));
   ASSERT_NE(fallback_api, nullptr);
   EXPECT_TRUE(HasCachedRead(*fallback_api));
+}
+
+TEST(FfiLoaderTest, SearchPathErrorLabels) {
+  // Two labeled paths without a sibling path must preserve their real labels
+  // instead of hardcoding "default search" / "sibling path".
+  EXPECT_THAT(
+      LoadFfiApiFromLabeledSearchPaths({
+          LabeledSearchPath{"python package hint", "/nonexistent/py_hint.so"},
+          LabeledSearchPath{"default search", "/nonexistent/default.so"},
+      }),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr("python package hint"),
+                     HasSubstr("/nonexistent/py_hint.so"),
+                     HasSubstr("default search"),
+                     HasSubstr("/nonexistent/default.so"),
+                     Not(HasSubstr("sibling path")))));
+
+  // Unlabeled two-path search does not fabricate source labels.
+  EXPECT_THAT(
+      LoadFfiApiFromSearchPaths({"/nonexistent/first.so",
+                                 "/nonexistent/second.so"}),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr("/nonexistent/first.so"),
+                     HasSubstr("/nonexistent/second.so"),
+                     Not(HasSubstr("default search")),
+                     Not(HasSubstr("sibling path")))));
 }
 
 TEST(FfiLoaderTest, ScopedTestFfiApiOverridesAndRestores) {

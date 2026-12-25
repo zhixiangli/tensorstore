@@ -57,6 +57,12 @@ Shared Runtime, Store Reuse, and Read Freshness
   streaming-only opt-in ``GCS_OBJECT_STORE_IMMUTABLE_SNAPSHOT=1`` (OFF by
   default, for immutable training shards only) never weakens TensorStore
   KvStore reads.
+- **OCDBT read coalescing:** When layering OCDBT over ``gcs_object_store``,
+  setting ``experimental_read_coalescing_max_merged_bytes`` (default ``0``,
+  disabled) to ``16777216`` (16 MiB) is recommended for large checkpoint
+  restores without regressing small-leaf reads (paired VM measurements across
+  Rapid, Standard flat, and Standard HNS showed consistent positive gains over
+  the uncapped default).
 
 Opt-In, Rollback, and Qualification Criteria
 --------------------------------------------

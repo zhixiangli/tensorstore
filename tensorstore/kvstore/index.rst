@@ -23,6 +23,7 @@ Root drivers
    file/index
    gcs/index
    gcs_grpc/index
+   gcs_object_store/index
    http/index
    memory/index
    s3/index

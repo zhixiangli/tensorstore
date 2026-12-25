@@ -159,6 +159,7 @@ cc_binary(
     testonly = True,
     srcs = ["test_ffi_valid.cc"],
     linkshared = True,
+    tags = ["skip-cmake"],
     visibility = ["//visibility:private"],
     deps = [":ffi_api"],
 )
@@ -168,6 +169,7 @@ cc_binary(
     testonly = True,
     srcs = ["test_ffi_abi_mismatch.cc"],
     linkshared = True,
+    tags = ["skip-cmake"],
     visibility = ["//visibility:private"],
     deps = [":ffi_api"],
 )
@@ -204,6 +206,7 @@ _EXTRA_FFI_TEST_FIXTURES = {
         srcs = ["test_ffi_valid.cc"],
         defines = defines,
         linkshared = True,
+        tags = ["skip-cmake"],
         visibility = ["//visibility:private"],
         deps = [":ffi_api"],
     )
@@ -232,6 +235,7 @@ tensorstore_cc_test(
         ":test_ffi_abi_mismatch.so",
         ":test_ffi_valid.so",
     ] + [":" + name for name in _EXTRA_FFI_TEST_FIXTURES],
+    tags = ["skip-cmake"],
     deps = [
         ":ffi_api",
         ":ffi_loader",

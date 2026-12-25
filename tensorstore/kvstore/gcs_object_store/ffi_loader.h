@@ -73,12 +73,25 @@ class ScopedPythonPackageLibraryHint {
 /// loads process-wide keyed by `path`.
 Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path);
 
+/// Candidate shared library path paired with an optional human-readable source
+/// label for error messages (for example, `"python package hint"`,
+/// `"default search"`, or `"sibling path"`).
+struct LabeledSearchPath {
+  std::string_view label;
+  std::string_view path;
+};
+
 /// Loads and validates `ObjectStoreGcsFfiV1` from the first openable candidate
 /// in `paths`. Only falls through when a candidate cannot be opened; an opened
 /// library with a missing symbol, ABI mismatch, or malformed table fails
 /// immediately without switching libraries.
 Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
     const std::vector<std::string_view>& paths);
+
+/// Same as `LoadFfiApiFromSearchPaths`, attaching each candidate's source label
+/// (when non-empty) to the combined failure message.
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromLabeledSearchPaths(
+    const std::vector<LabeledSearchPath>& paths);
 
 /// RAII test hook that overrides `GetFfiApi()` for the lifetime of this guard
 /// and restores the previous override on destruction.

@@ -182,11 +182,7 @@ Result<ExtractedCredentials> ExtractCredentials(
       &creds_json));
 
   ExtractedCredentials out;
-  auto type_it = creds_json.find("type");
-  if (type_it == creds_json.end() || !type_it->second.is_string()) {
-    return out;  // Default ADC.
-  }
-  const std::string& cred_type = type_it->second.get_ref<const std::string&>();
+  const std::string cred_type = spec.GetType();
   if (cred_type.empty() || cred_type == "google_default") {
     return out;
   }
@@ -196,9 +192,10 @@ Result<ExtractedCredentials> ExtractCredentials(
   }
   if (cred_type == "access_token") {
     auto tok_it = creds_json.find("access_token");
-    if (tok_it == creds_json.end() || !tok_it->second.is_string()) {
+    if (tok_it == creds_json.end() || !tok_it->second.is_string() ||
+        tok_it->second.get_ref<const std::string&>().empty()) {
       return absl::InvalidArgumentError(
-          "access_token credential requires a string access_token field");
+          "access_token credential requires a non-empty access_token field");
     }
     out.bearer_token = tok_it->second.get<std::string>();
     return out;
@@ -210,10 +207,14 @@ Result<ExtractedCredentials> ExtractCredentials(
       out.credentials_path = path_it->second.get<std::string>();
       return out;
     }
-    if (creds_json.size() <= 1) {
+    const size_t min_keys = creds_json.count("type") != 0 ? 1 : 0;
+    if (creds_json.size() <= min_keys) {
       return absl::InvalidArgumentError(
           "service_account credential must specify either a path or inline "
           "JSON fields");
+    }
+    if (creds_json.count("type") == 0) {
+      creds_json["type"] = "service_account";
     }
     out.credentials_json = ::nlohmann::json(creds_json).dump();
     return out;
@@ -407,8 +408,16 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
           free_buffer_if_present();
           StorageGeneration gen;
           if (result->has_generation) {
-            TENSORSTORE_ASSIGN_OR_RETURN(
-                gen, DecodeStorageGeneration(result->generation));
+            if (result->generation == 0 &&
+                StorageGeneration::IsUnknown(
+                    self->options.generation_conditions.if_equal) &&
+                StorageGeneration::IsNoValue(
+                    self->options.generation_conditions.if_not_equal)) {
+              gen = StorageGeneration::NoValue();
+            } else {
+              TENSORSTORE_ASSIGN_OR_RETURN(
+                  gen, DecodeStorageGeneration(result->generation));
+            }
           } else if (!StorageGeneration::IsUnknown(
                          self->options.generation_conditions.if_equal)) {
             gen = StorageGeneration::Unknown();

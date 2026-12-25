@@ -22,9 +22,12 @@ allOf:
       title: Custom endpoint URL to use for Google Cloud Storage requests.
       description: |
         Must start with :literal:`http://` or :literal:`https://` and must not
-        contain userinfo.  When unset, the backend inherits
-        :envvar:`STORAGE_EMULATOR_HOST`, :envvar:`GOOGLE_BASE_URL`, or the
-        default Google Cloud Storage endpoint.
+        contain userinfo.  Plaintext :literal:`http://` endpoints require
+        :literal:`experimental_gcs_grpc_credentials` set to
+        :json:`{"type": "insecure"}` (anonymous access).  When unset, the
+        backend inherits :literal:`STORAGE_EMULATOR_HOST`,
+        :literal:`GOOGLE_BASE_URL`, or the default Google Cloud Storage
+        endpoint.
       examples:
       - "http://localhost:8080"
       - "https://storage.googleapis.com"
@@ -50,10 +53,13 @@ allOf:
         When unset or :json:`0`, inherits the backend default.
     timeout:
       type: string
-      title: Per-attempt request timeout.
+      title: Request timeout.
       description: |
-        Specified as a duration string, e.g. :json:`"5s"`.  When unset or
-        :json:`"0s"`, inherits the backend default.
+        Specified as a duration string, e.g. :json:`"5s"`.  Applies per-attempt
+        for Bidi reads, deletes, and lists, and bounds the entire request or
+        upload (including retries, and resumable chunks for writes) for HTTP
+        reads and writes.  When unset or :json:`"0s"`, inherits the backend
+        default.
     gcs_user_project:
       $ref: ContextResource
       description: |-
