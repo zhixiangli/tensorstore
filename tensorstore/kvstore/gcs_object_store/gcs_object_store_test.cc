@@ -909,15 +909,18 @@ TEST(GcsObjectStoreTest, CacheableReadDoesNotClaimFreshValidation) {
 
 TEST(GcsObjectStoreTest, Abi11KeepsCachedRead) {
   auto& mock = GetGlobalMock();
-  auto v11 = *mock.api();
-  v11.abi_minor = 1;
-  v11.struct_size =
-      offsetof(ObjectStoreGcsFfiV1, read_cached) + sizeof(v11.read_cached);
-  v11.streaming = nullptr;
-  ASSERT_LT(v11.struct_size, sizeof(ObjectStoreGcsFfiV1));
-  EXPECT_TRUE(HasCachedRead(v11));
+  static const ObjectStoreGcsFfiV1 kV11 = [&] {
+    auto api = *mock.api();
+    api.abi_minor = 1;
+    api.struct_size =
+        offsetof(ObjectStoreGcsFfiV1, read_cached) + sizeof(api.read_cached);
+    api.streaming = nullptr;
+    return api;
+  }();
+  ASSERT_LT(kV11.struct_size, sizeof(ObjectStoreGcsFfiV1));
+  EXPECT_TRUE(HasCachedRead(kV11));
 
-  ScopedTestFfiApi guard(&v11);
+  ScopedTestFfiApi guard(&kV11);
   TENSORSTORE_ASSERT_OK_AND_ASSIGN(
       auto store, kvstore::Open({{"driver", "gcs_object_store"},
                                  {"bucket", "abi11-bucket"}})
@@ -937,13 +940,16 @@ TEST(GcsObjectStoreTest, Abi11KeepsCachedRead) {
 
 TEST(GcsObjectStoreTest, OldApiFallsBackToFreshRead) {
   auto& mock = GetGlobalMock();
-  auto legacy = *mock.api();
-  legacy.struct_size = offsetof(ObjectStoreGcsFfiV1, read_cached);
-  legacy.abi_minor = 0;
-  legacy.read_cached = nullptr;
-  legacy.streaming = nullptr;
-  EXPECT_FALSE(HasCachedRead(legacy));
-  ScopedTestFfiApi guard(&legacy);
+  static const ObjectStoreGcsFfiV1 kLegacy = [&] {
+    auto api = *mock.api();
+    api.struct_size = offsetof(ObjectStoreGcsFfiV1, read_cached);
+    api.abi_minor = 0;
+    api.read_cached = nullptr;
+    api.streaming = nullptr;
+    return api;
+  }();
+  EXPECT_FALSE(HasCachedRead(kLegacy));
+  ScopedTestFfiApi guard(&kLegacy);
   TENSORSTORE_ASSERT_OK_AND_ASSIGN(
       auto store, kvstore::Open({{"driver", "gcs_object_store"},
                                  {"bucket", "legacy-bucket"}})
