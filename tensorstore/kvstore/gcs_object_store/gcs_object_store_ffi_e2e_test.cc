@@ -942,66 +942,57 @@ TEST(GcsObjectStoreFfiE2eTest, StrictAfterCachedRead) {
   auto writer = OpenGcsGrpcStore("strict_after_cached/");
   auto reader = OpenObjectStore("bidi", "strict_after_cached/");
 
+  auto warm_and_verify_cache = [&](const tensorstore::StorageGeneration& gen,
+                                   std::string_view expected_prefix,
+                                   std::string_view expected_mid) {
+    kvstore::ReadOptions opts;
+    opts.staleness_bound = absl::InfinitePast();
+    opts.byte_range = {0, static_cast<int64_t>(expected_prefix.size())};
+    auto warm = kvstore::Read(reader, "k", opts).result().value();
+    const absl::Time after_warm = absl::Now();
+    EXPECT_EQ(warm.value, absl::Cord(expected_prefix));
+    EXPECT_EQ(warm.stamp.generation, gen);
+    EXPECT_NE(warm.stamp.time, absl::InfinitePast());
+
+    absl::SleepFor(absl::Milliseconds(25));
+    const absl::Time before_cached = absl::Now();
+    opts.byte_range = {
+        static_cast<int64_t>(expected_prefix.size()),
+        static_cast<int64_t>(expected_prefix.size() + expected_mid.size())};
+    auto cached = kvstore::Read(reader, "k", opts).result().value();
+    EXPECT_EQ(cached.value, absl::Cord(expected_mid));
+    EXPECT_EQ(cached.stamp.generation, gen);
+    EXPECT_LE(cached.stamp.time, after_warm);
+    EXPECT_LT(cached.stamp.time, before_cached);
+    return std::make_pair(after_warm, cached);
+  };
+
   TENSORSTORE_ASSERT_OK_AND_ASSIGN(
       auto written_v1,
-      kvstore::Write(writer, "k", absl::Cord("old-value-payload")).result());
+      kvstore::Write(writer, "k", absl::Cord("v1-old-value-data")).result());
 
-  // 1. First unconditional nonempty InfinitePast read warms the descriptor and
-  //    records the original validation timestamp.
-  kvstore::ReadOptions warm_opts;
-  warm_opts.staleness_bound = absl::InfinitePast();
-  warm_opts.byte_range = {0, 3};
-  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
-      auto warm, kvstore::Read(reader, "k", warm_opts).result());
-  const absl::Time after_warm = absl::Now();
-  EXPECT_EQ(warm.value, absl::Cord("old"));
-  EXPECT_EQ(warm.stamp.generation, written_v1.generation);
-  EXPECT_NE(warm.stamp.time, absl::InfinitePast());
-
+  // 1. Warm cache with v1 and verify consecutive unconditional nonempty
+  //    InfinitePast reads preserve the exact original validation timestamp.
+  auto [after_warm_v1, cached_v1] =
+      warm_and_verify_cache(written_v1.generation, "v1-", "old");
   absl::SleepFor(absl::Milliseconds(25));
-  const absl::Time before_cached = absl::Now();
-
-  // 2. Subsequent unconditional nonempty InfinitePast reads reuse the warm
-  //    cache and preserve the original validation timestamp without advancing.
-  kvstore::ReadOptions cached_opts;
-  cached_opts.staleness_bound = absl::InfinitePast();
-  cached_opts.byte_range = {4, 9};
-  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
-      auto cached, kvstore::Read(reader, "k", cached_opts).result());
-  EXPECT_EQ(cached.value, absl::Cord("value"));
-  EXPECT_EQ(cached.stamp.generation, written_v1.generation);
-  EXPECT_LE(cached.stamp.time, after_warm);
-  EXPECT_LT(cached.stamp.time, before_cached);
-
-  absl::SleepFor(absl::Milliseconds(25));
-  cached_opts.byte_range = {10, 17};
-  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
-      auto cached2, kvstore::Read(reader, "k", cached_opts).result());
-  EXPECT_EQ(cached2.value, absl::Cord("payload"));
-  EXPECT_EQ(cached2.stamp.generation, written_v1.generation);
-  EXPECT_EQ(cached2.stamp.time, cached.stamp.time);
-
-  // Externally overwrite the key with a new generation.
-  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
-      auto written_v2,
-      kvstore::Write(writer, "k", absl::Cord("new-value-updated")).result());
-  ASSERT_NE(written_v2.generation, written_v1.generation);
-
-  // 3. 0-byte InfinitePast probe must NOT reuse cache — must validate live.
   {
-    kvstore::ReadOptions empty_probe;
-    empty_probe.staleness_bound = absl::InfinitePast();
-    empty_probe.byte_range = {0, 0};
+    kvstore::ReadOptions opts;
+    opts.staleness_bound = absl::InfinitePast();
+    opts.byte_range = {7, 12};
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(
-        auto probed, kvstore::Read(reader, "k", empty_probe).result());
-    EXPECT_EQ(probed.state, kvstore::ReadResult::kValue);
-    EXPECT_EQ(probed.value, absl::Cord());
-    EXPECT_EQ(probed.stamp.generation, written_v2.generation);
-    EXPECT_GT(probed.stamp.time, after_warm);
+        auto cached2, kvstore::Read(reader, "k", opts).result());
+    EXPECT_EQ(cached2.value, absl::Cord("value"));
+    EXPECT_EQ(cached2.stamp.generation, written_v1.generation);
+    EXPECT_EQ(cached2.stamp.time, cached_v1.stamp.time);
   }
 
-  // 4. Conditional InfinitePast read (if_equal = old gen) must validate live
-  //    and abort instead of serving stale cached bytes.
+  // 2. Conditional if_equal InfinitePast read while cache STILL holds v1:
+  //    external overwrite to v2 must cause live validation and abort.
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written_v2,
+      kvstore::Write(writer, "k", absl::Cord("v2-cond-eq-value!")).result());
+  ASSERT_NE(written_v2.generation, written_v1.generation);
   {
     kvstore::ReadOptions cond_eq;
     cond_eq.staleness_bound = absl::InfinitePast();
@@ -1012,30 +1003,69 @@ TEST(GcsObjectStoreFfiE2eTest, StrictAfterCachedRead) {
     EXPECT_EQ(res.state, kvstore::ReadResult::kUnspecified);
   }
 
-  // 5. Conditional InfinitePast read (if_not_equal = old gen) must validate
-  //    live and return the updated value.
+  // 3. Conditional if_not_equal InfinitePast read while cache STILL holds v1:
+  //    must bypass stale v1 cache, validate live, and return v2.
   {
+    absl::SleepFor(absl::Milliseconds(25));
+    const absl::Time before_cond_neq = absl::Now();
     kvstore::ReadOptions cond_neq;
     cond_neq.staleness_bound = absl::InfinitePast();
     cond_neq.generation_conditions.if_not_equal = written_v1.generation;
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(
         auto res, kvstore::Read(reader, "k", cond_neq).result());
     EXPECT_EQ(res.state, kvstore::ReadResult::kValue);
-    EXPECT_EQ(res.value, absl::Cord("new-value-updated"));
+    EXPECT_EQ(res.value, absl::Cord("v2-cond-eq-value!"));
     EXPECT_EQ(res.stamp.generation, written_v2.generation);
+    EXPECT_GE(res.stamp.time, before_cond_neq);
   }
 
-  // 6. Finite staleness_bound must validate live (only InfinitePast caches).
+  // 4. Re-warm cache to v2, then externally overwrite to v3; finite
+  //    staleness_bound (even older than v2's validation time) MUST bypass
+  //    stale v2 cache, validate live, return v3, and advance stamp.time.
+  auto [after_warm_v2, cached_v2] =
+      warm_and_verify_cache(written_v2.generation, "v2-", "cond");
+  (void)cached_v2;
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written_v3,
+      kvstore::Write(writer, "k", absl::Cord("v3-finite-bound!!")).result());
+  ASSERT_NE(written_v3.generation, written_v2.generation);
   {
+    absl::SleepFor(absl::Milliseconds(25));
+    const absl::Time before_finite = absl::Now();
     kvstore::ReadOptions finite_opts;
-    finite_opts.staleness_bound = warm.stamp.time;
+    finite_opts.staleness_bound = after_warm_v2;
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(
         auto res, kvstore::Read(reader, "k", finite_opts).result());
-    EXPECT_EQ(res.value, absl::Cord("new-value-updated"));
-    EXPECT_EQ(res.stamp.generation, written_v2.generation);
+    EXPECT_EQ(res.value, absl::Cord("v3-finite-bound!!"));
+    EXPECT_EQ(res.stamp.generation, written_v3.generation);
+    EXPECT_GE(res.stamp.time, before_finite);
   }
 
-  // 7. Default strict read after external delete must observe NotFound.
+  // 5. Re-warm cache to v3, then externally overwrite to v4; 0-byte
+  //    InfinitePast probe MUST bypass stale v3 cache, validate live, observe
+  //    v4's generation, and advance stamp.time.
+  (void)warm_and_verify_cache(written_v3.generation, "v3-", "fini");
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written_v4,
+      kvstore::Write(writer, "k", absl::Cord("v4-zero-byte-prb!")).result());
+  ASSERT_NE(written_v4.generation, written_v3.generation);
+  {
+    absl::SleepFor(absl::Milliseconds(25));
+    const absl::Time before_probe = absl::Now();
+    kvstore::ReadOptions empty_probe;
+    empty_probe.staleness_bound = absl::InfinitePast();
+    empty_probe.byte_range = {0, 0};
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+        auto probed, kvstore::Read(reader, "k", empty_probe).result());
+    EXPECT_EQ(probed.state, kvstore::ReadResult::kValue);
+    EXPECT_EQ(probed.value, absl::Cord());
+    EXPECT_EQ(probed.stamp.generation, written_v4.generation);
+    EXPECT_GE(probed.stamp.time, before_probe);
+  }
+
+  // 6. Re-warm cache to v4, then externally delete; default strict read MUST
+  //    bypass stale v4 cache and observe NotFound.
+  (void)warm_and_verify_cache(written_v4.generation, "v4-", "zero");
   TENSORSTORE_ASSERT_OK(kvstore::Delete(writer, "k"));
   EXPECT_THAT(kvstore::Read(reader, "k").result(),
               MatchesKvsReadResultNotFound());
