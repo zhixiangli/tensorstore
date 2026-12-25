@@ -22,6 +22,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
 #include "absl/status/status.h"
 #include "tensorstore/internal/env.h"
@@ -56,6 +57,9 @@ ABSL_FLAG(std::string, malformed_v10_oversized_so, "",
 ABSL_FLAG(std::string, malformed_exceeds_capacity_so, "",
           "Path to malformed exceeds-capacity fixture.");
 
+ABSL_DECLARE_FLAG(std::optional<std::string>,
+                  tensorstore_gcs_object_store_ffi_lib);
+
 namespace {
 
 using ::tensorstore::IsOk;
@@ -69,6 +73,9 @@ using ::tensorstore::internal_gcs_object_store::GetFfiApi;
 using ::tensorstore::internal_gcs_object_store::HasCachedRead;
 using ::tensorstore::internal_gcs_object_store::LoadFfiApiFromPath;
 using ::tensorstore::internal_gcs_object_store::LoadFfiApiFromSearchPaths;
+using ::tensorstore::internal_gcs_object_store::
+    RegisterPythonPackageLibraryHint;
+using ::tensorstore::internal_gcs_object_store::ScopedPythonPackageLibraryHint;
 using ::tensorstore::internal_gcs_object_store::ScopedTestFfiApi;
 using ::tensorstore::internal_gcs_object_store::ValidateByteRangeRequest;
 using ::testing::AllOf;
@@ -95,6 +102,22 @@ class ScopedEnvVar {
 
  private:
   const char* name_;
+  std::optional<std::string> previous_;
+};
+
+class ScopedFfiLibFlag {
+ public:
+  explicit ScopedFfiLibFlag(std::optional<std::string> value)
+      : previous_(absl::GetFlag(FLAGS_tensorstore_gcs_object_store_ffi_lib)) {
+    absl::SetFlag(&FLAGS_tensorstore_gcs_object_store_ffi_lib,
+                  std::move(value));
+  }
+  ~ScopedFfiLibFlag() {
+    absl::SetFlag(&FLAGS_tensorstore_gcs_object_store_ffi_lib,
+                  std::move(previous_));
+  }
+
+ private:
   std::optional<std::string> previous_;
 };
 
@@ -346,6 +369,100 @@ TEST(FfiLoaderTest, ScopedTestFfiApiOverridesAndRestores) {
   }
   // After outer guard exits, GetFfiApi() falls back to env var (nonexistent).
   EXPECT_THAT(GetFfiApi(), StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(FfiLoaderTest, PythonPackageHintPrecedenceAndNonSwitching) {
+  const std::string valid_path = absl::GetFlag(FLAGS_valid_fixture_so);
+  const std::string v11_path = absl::GetFlag(FLAGS_v11_fixture_so);
+  const std::string mismatch_path =
+      absl::GetFlag(FLAGS_abi_mismatch_fixture_so);
+  ASSERT_FALSE(valid_path.empty());
+  ASSERT_FALSE(v11_path.empty());
+  ASSERT_FALSE(mismatch_path.empty());
+
+  // 1. Priority 3 Python package hint is used when P1 flag and P2 env are unset.
+  {
+    ScopedFfiLibFlag flag(std::nullopt);
+    ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB", std::nullopt);
+    ScopedPythonPackageLibraryHint hint(valid_path);
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                     GetFfiApi());
+    ASSERT_NE(api, nullptr);
+    EXPECT_EQ(api->abi_minor, 2u);
+  }
+
+  // 2. RegisterPythonPackageLibraryHint stores path without touching env var.
+  {
+    ScopedFfiLibFlag flag(std::nullopt);
+    ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB", std::nullopt);
+    ScopedPythonPackageLibraryHint restore(std::nullopt);
+    RegisterPythonPackageLibraryHint(v11_path);
+    EXPECT_EQ(tensorstore::internal::GetEnv("OBJECT_STORE_GCS_FFI_LIB"),
+              std::nullopt);
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                     GetFfiApi());
+    ASSERT_NE(api, nullptr);
+    EXPECT_EQ(api->abi_minor, 1u);
+    RegisterPythonPackageLibraryHint("");
+  }
+
+  // 3. Priority 2 (OBJECT_STORE_GCS_FFI_LIB) overrides Priority 3 hint and
+  //    fails fast when broken (never falls back to valid hint).
+  {
+    ScopedFfiLibFlag flag(std::nullopt);
+    ScopedPythonPackageLibraryHint hint(valid_path);
+    {
+      ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB",
+                       "/nonexistent/broken_p2_env.so");
+      EXPECT_THAT(
+          GetFfiApi(),
+          StatusIs(absl::StatusCode::kFailedPrecondition,
+                   HasSubstr("/nonexistent/broken_p2_env.so")));
+    }
+    {
+      ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB", v11_path);
+      TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                       GetFfiApi());
+      EXPECT_EQ(api->abi_minor, 1u);
+    }
+  }
+
+  // 4. Priority 1 (--tensorstore_gcs_object_store_ffi_lib) overrides Priority 2
+  //    and Priority 3, fails fast when broken, and empty flag does not mask P2.
+  {
+    ScopedPythonPackageLibraryHint hint(valid_path);
+    ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB", valid_path);
+    {
+      ScopedFfiLibFlag flag("/nonexistent/broken_p1_flag.so");
+      EXPECT_THAT(
+          GetFfiApi(),
+          StatusIs(absl::StatusCode::kFailedPrecondition,
+                   HasSubstr("/nonexistent/broken_p1_flag.so")));
+    }
+    {
+      ScopedFfiLibFlag flag(v11_path);
+      TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                       GetFfiApi());
+      EXPECT_EQ(api->abi_minor, 1u);
+    }
+    {
+      ScopedFfiLibFlag empty_flag(std::string(""));
+      TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                       GetFfiApi());
+      EXPECT_EQ(api->abi_minor, 2u);
+    }
+  }
+
+  // 5. Incompatible library at Priority 3 hint fails explicitly without
+  //    switching to a fallback library.
+  {
+    ScopedFfiLibFlag flag(std::nullopt);
+    ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB", std::nullopt);
+    ScopedPythonPackageLibraryHint hint(mismatch_path);
+    EXPECT_THAT(GetFfiApi(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         AllOf(HasSubstr("ABI"), HasSubstr("99"))));
+  }
 }
 
 TEST(StatusUtilTest, MapsAllCanonicalStatusCodes) {

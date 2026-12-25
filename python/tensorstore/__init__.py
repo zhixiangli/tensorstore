@@ -31,6 +31,10 @@ from ._tensorstore import IndexTransform
 from ._tensorstore import Promise
 from ._tensorstore import Spec
 from ._tensorstore import TensorStore
+from ._tensorstore import _register_gcs_object_store_ffi_hint
+
+_register_gcs_object_store_ffi_hint()
+del _register_gcs_object_store_ffi_hint
 
 newaxis = None
 """Alias for `None` used in :ref:`indexing expressions<python-indexing>` to specify a new singleton dimension.

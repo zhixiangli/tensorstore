@@ -31,6 +31,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/stat.h>
 #endif
 
 #include "absl/base/no_destructor.h"
@@ -68,6 +69,7 @@ constexpr std::string_view kDefaultLibraryName = "libobject_store_gcs_ffi.so";
 struct LoaderState {
   absl::Mutex mutex;
   const ObjectStoreGcsFfiV1* test_override ABSL_GUARDED_BY(mutex) = nullptr;
+  std::optional<std::string> python_package_hint ABSL_GUARDED_BY(mutex);
   absl::flat_hash_map<std::string, std::unique_ptr<ObjectStoreGcsFfiV1>>
       loaded_by_path ABSL_GUARDED_BY(mutex);
 };
@@ -137,8 +139,12 @@ OpenSymbolResult OpenAndLookupSymbol(const std::string& path) {
   HMODULE handle = LoadLibraryExW(wide_path->c_str(), nullptr, 0);
   if (handle == nullptr) {
     const std::string os_err = FormatWindowsError(GetLastError());
+    const bool has_sep =
+        path.find('\\') != std::string::npos || path.find('/') != std::string::npos;
+    const bool exists_on_disk =
+        has_sep && GetFileAttributesW(wide_path->c_str()) != INVALID_FILE_ATTRIBUTES;
     return OpenSymbolResult{
-        nullptr, /*library_opened=*/false,
+        nullptr, /*library_opened=*/exists_on_disk,
         absl::FailedPreconditionError(absl::StrFormat(
             "Failed to load object_store_gcs FFI library '%s': %s. Set %s or "
             "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
@@ -194,8 +200,13 @@ OpenSymbolResult OpenAndLookupSymbol(const std::string& path) {
   void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
     const char* err = dlerror();
+    bool exists_on_disk = false;
+    if (path.find('/') != std::string::npos) {
+      struct stat st = {};
+      exists_on_disk = (stat(path.c_str(), &st) == 0);
+    }
     return OpenSymbolResult{
-        nullptr, /*library_opened=*/false,
+        nullptr, /*library_opened=*/exists_on_disk,
         absl::FailedPreconditionError(absl::StrFormat(
             "Failed to load object_store_gcs FFI library '%s': %s. Set %s or "
             "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
@@ -457,29 +468,76 @@ Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
 }
 
 Result<const ObjectStoreGcsFfiV1*> GetFfiApi() {
+  std::optional<std::string> python_hint;
   {
     auto& state = GetLoaderState();
     absl::MutexLock lock(state.mutex);
     if (state.test_override != nullptr) {
       return state.test_override;
     }
+    python_hint = state.python_package_hint;
   }
 
-  // Explicit flag or environment variable takes precedence and fails fast
-  // without falling back to default search paths.
-  if (auto configured = internal::GetFlagOrEnvValue(
-          FLAGS_tensorstore_gcs_object_store_ffi_lib, kEnvVarName.data());
-      configured.has_value() && !configured->empty()) {
-    return LoadFfiApiFromPath(*configured);
+  // Priority 1: Explicit TensorStore flag (fails fast, never falls back).
+  if (auto flag_val = absl::GetFlag(FLAGS_tensorstore_gcs_object_store_ffi_lib);
+      flag_val.has_value() && !flag_val->empty()) {
+    return LoadFfiApiFromPath(*flag_val);
+  }
+  // Priority 2: Shared explicit environment variable (fails fast, never falls
+  // back).
+  if (auto env_val = internal::GetEnv(kEnvVarName.data());
+      env_val.has_value() && !env_val->empty()) {
+    return LoadFfiApiFromPath(*env_val);
   }
 
+  // Priority 3: Optional shared Python wheel hint.
+  // Priority 4: Default shared library search, then sibling directory of the
+  // current module.
   std::vector<std::string_view> candidates;
-  candidates.push_back(kDefaultLibraryName);
+  const auto push_unique = [&](std::string_view candidate) {
+    if (candidate.empty()) return;
+    for (std::string_view existing : candidates) {
+      if (existing == candidate) return;
+    }
+    candidates.push_back(candidate);
+  };
+  if (python_hint.has_value()) {
+    push_unique(*python_hint);
+  }
+  push_unique(kDefaultLibraryName);
   std::optional<std::string> sibling = GetSiblingLibraryPath();
-  if (sibling.has_value() && *sibling != kDefaultLibraryName) {
-    candidates.push_back(*sibling);
+  if (sibling.has_value()) {
+    push_unique(*sibling);
   }
   return LoadFfiApiFromSearchPaths(candidates);
+}
+
+void RegisterPythonPackageLibraryHint(std::string_view path) {
+  auto& state = GetLoaderState();
+  absl::MutexLock lock(state.mutex);
+  if (path.empty()) {
+    state.python_package_hint.reset();
+  } else {
+    state.python_package_hint = std::string(path);
+  }
+}
+
+ScopedPythonPackageLibraryHint::ScopedPythonPackageLibraryHint(
+    std::optional<std::string> path) {
+  auto& state = GetLoaderState();
+  absl::MutexLock lock(state.mutex);
+  previous_ = std::move(state.python_package_hint);
+  if (path.has_value() && !path->empty()) {
+    state.python_package_hint = std::move(path);
+  } else {
+    state.python_package_hint.reset();
+  }
+}
+
+ScopedPythonPackageLibraryHint::~ScopedPythonPackageLibraryHint() {
+  auto& state = GetLoaderState();
+  absl::MutexLock lock(state.mutex);
+  state.python_package_hint = std::move(previous_);
 }
 
 ScopedTestFfiApi::ScopedTestFfiApi(const ObjectStoreGcsFfiV1* api) {

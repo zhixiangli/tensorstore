@@ -62,6 +62,7 @@
 #include "tensorstore/json_serialization_options.h"
 #include "tensorstore/json_serialization_options_base.h"
 #include "tensorstore/kvstore/byte_range.h"
+#include "tensorstore/kvstore/gcs_object_store/ffi_loader.h"
 #include "tensorstore/kvstore/generation.h"
 #include "tensorstore/kvstore/key_range.h"
 #include "tensorstore/kvstore/kvstore.h"
@@ -1957,6 +1958,32 @@ Generation and timestamp associated with the value.
 }
 
 void RegisterKvStoreBindings(pybind11::module m, Executor defer) {
+  m.def(
+      "_register_gcs_object_store_ffi_hint",
+      [](std::optional<std::string> path) {
+        if (path.has_value()) {
+          internal_gcs_object_store::RegisterPythonPackageLibraryHint(*path);
+          return;
+        }
+        try {
+          py::object pkg = py::module_::import("object_store_gcs_ffi");
+          py::object lib_path_obj = pkg.attr("library_path")();
+          if (!lib_path_obj.is_none()) {
+            std::string lib_path = lib_path_obj.cast<std::string>();
+            if (!lib_path.empty()) {
+              internal_gcs_object_store::RegisterPythonPackageLibraryHint(
+                  lib_path);
+            }
+          }
+        } catch (py::error_already_set& e) {
+          if (e.matches(PyExc_ImportError) || e.matches(PyExc_OSError) ||
+              e.matches(PyExc_AttributeError) || e.matches(PyExc_TypeError)) {
+            return;
+          }
+          throw;
+        }
+      },
+      py::arg("path") = std::nullopt);
   auto kvstore_cls = MakeKvStoreClass(m);
   defer([kvstore_cls]() mutable { DefineKvStoreAttributes(kvstore_cls); });
   defer([cls = MakeKvStoreSpecClass(kvstore_cls)]() mutable {

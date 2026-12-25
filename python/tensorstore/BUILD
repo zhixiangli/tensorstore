@@ -1153,6 +1153,7 @@ pybind11_cc_library(
         "//tensorstore/kvstore:byte_range",
         "//tensorstore/kvstore:generation",
         "//tensorstore/kvstore:key_range",
+        "//tensorstore/kvstore/gcs_object_store:ffi_loader",
         "//tensorstore/util:executor",
         "//tensorstore/util:future",
         "//tensorstore/util:result",

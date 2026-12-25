@@ -15,6 +15,8 @@
 #ifndef TENSORSTORE_KVSTORE_GCS_OBJECT_STORE_FFI_LOADER_H_
 #define TENSORSTORE_KVSTORE_GCS_OBJECT_STORE_FFI_LOADER_H_
 
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -35,13 +37,37 @@ bool HasCachedRead(const ObjectStoreGcsFfiV1& api);
 ///   2. Explicit path from `--tensorstore_gcs_object_store_ffi_lib` or
 ///      `OBJECT_STORE_GCS_FFI_LIB` (fails fast if missing or incompatible;
 ///      never falls back).
-///   3. Default shared library search (`libobject_store_gcs_ffi.so` /
+///   3. Optional shared Python package hint registered via
+///      `RegisterPythonPackageLibraryHint()` before first open.
+///   4. Default shared library search (`libobject_store_gcs_ffi.so` /
 ///      `.dylib` / `.dll`) and sibling directory of the current module.
 ///
 /// Loaded shared libraries are intentionally never unloaded (`dlclose` is
 /// never called) so background Tokio worker threads and `absl::Cord` external
 /// buffer deleters remain valid for process lifetime.
 Result<const ObjectStoreGcsFfiV1*> GetFfiApi();
+
+/// Registers an optional library path hint from the `object_store_gcs_ffi`
+/// Python package before the first backend open. Stores only the path string;
+/// never mutates the process environment and never eagerly loads the library.
+/// Passing an empty path clears any previously registered hint.
+void RegisterPythonPackageLibraryHint(std::string_view path);
+
+/// RAII test hook that installs a Python package library hint for the lifetime
+/// of this guard and restores the previous hint on destruction.
+class ScopedPythonPackageLibraryHint {
+ public:
+  explicit ScopedPythonPackageLibraryHint(std::optional<std::string> path);
+  ~ScopedPythonPackageLibraryHint();
+
+  ScopedPythonPackageLibraryHint(const ScopedPythonPackageLibraryHint&) =
+      delete;
+  ScopedPythonPackageLibraryHint& operator=(
+      const ScopedPythonPackageLibraryHint&) = delete;
+
+ private:
+  std::optional<std::string> previous_;
+};
 
 /// Loads and validates `ObjectStoreGcsFfiV1` from `path`, caching successful
 /// loads process-wide keyed by `path`.
