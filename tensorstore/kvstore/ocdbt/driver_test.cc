@@ -2138,4 +2138,81 @@ TEST(OcdbtTest, ManifestWriteConflictRetriesWithBackoff) {
   }
 }
 
+TEST(OcdbtDriverTest, ExperimentalReadCoalescingMaxMergedBytesRoundTrip) {
+  auto context = Context::Default();
+
+  // Omitted by default from both IncludeDefaults{false} and {true}.
+  const ::nlohmann::json default_spec{
+      {"driver", "ocdbt"},
+      {"base", {{"driver", "memory"}}},
+  };
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto default_store, kvstore::Open(default_spec, context).result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto default_bound_spec,
+                                   default_store.spec());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto default_json_no_defaults,
+      default_bound_spec.ToJson(tensorstore::IncludeDefaults{false}));
+  EXPECT_FALSE(default_json_no_defaults.contains(
+      "experimental_read_coalescing_max_merged_bytes"));
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto default_json_with_defaults,
+      default_bound_spec.ToJson(tensorstore::IncludeDefaults{true}));
+  EXPECT_FALSE(default_json_with_defaults.contains(
+      "experimental_read_coalescing_max_merged_bytes"));
+
+  // Explicit value round-trips through Spec::FromJson, Open, and bound spec.
+  const ::nlohmann::json cap_4096_spec{
+      {"driver", "ocdbt"},
+      {"base", {{"driver", "memory"}}},
+      {"experimental_read_coalescing_threshold_bytes", 1024},
+      {"experimental_read_coalescing_merged_bytes", 2048},
+      {"experimental_read_coalescing_max_merged_bytes", 4096},
+      {"experimental_read_coalescing_interval", "10ms"},
+  };
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto parsed_4096,
+                                   kvstore::Spec::FromJson(cap_4096_spec));
+  EXPECT_THAT(parsed_4096.ToJson(tensorstore::IncludeDefaults{false}),
+              ::testing::Optional(tensorstore::MatchesJson(cap_4096_spec)));
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store_4096, kvstore::Open(parsed_4096, context).result());
+  EXPECT_THAT(
+      store_4096.spec().value().ToJson(tensorstore::IncludeDefaults{false}),
+      ::testing::Optional(tensorstore::MatchesJson(cap_4096_spec)));
+  TENSORSTORE_ASSERT_OK(kvstore::Write(store_4096, "k", absl::Cord("v")));
+  EXPECT_THAT(kvstore::Read(store_4096, "k").result(),
+              MatchesKvsReadResult(absl::Cord("v")));
+
+  // Same spec shares cached driver; different cap or explicit 0 is distinct.
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store_4096_dup, kvstore::Open(cap_4096_spec, context).result());
+  EXPECT_EQ(store_4096_dup.driver, store_4096.driver);
+
+  ::nlohmann::json cap_8192_spec = cap_4096_spec;
+  cap_8192_spec["experimental_read_coalescing_max_merged_bytes"] = 8192;
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store_8192, kvstore::Open(cap_8192_spec, context).result());
+  EXPECT_NE(store_8192.driver, store_4096.driver);
+
+  const ::nlohmann::json cap_zero_spec{
+      {"driver", "ocdbt"},
+      {"base", {{"driver", "memory"}}},
+      {"experimental_read_coalescing_max_merged_bytes", 0},
+  };
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store_zero, kvstore::Open(cap_zero_spec, context).result());
+  EXPECT_THAT(
+      store_zero.spec().value().ToJson(tensorstore::IncludeDefaults{false}),
+      ::testing::Optional(tensorstore::MatchesJson(cap_zero_spec)));
+  EXPECT_NE(store_zero.driver, default_store.driver);
+
+  // Negative values are rejected.
+  EXPECT_THAT(kvstore::Spec::FromJson({
+                  {"driver", "ocdbt"},
+                  {"base", {{"driver", "memory"}}},
+                  {"experimental_read_coalescing_max_merged_bytes", -1},
+              }),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace

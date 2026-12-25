@@ -1217,4 +1217,50 @@ TEST(GcsObjectStoreFfiE2eTest, CoexistenceWithGcsGrpc) {
                                               MatchesListEntry("from_obj")));
 }
 
+TEST(GcsObjectStoreFfiE2ETest, MultiChunkCordZeroCopyWrite) {
+  REQUIRE_FFI_LIB_OR_SKIP();
+  constexpr size_t kChunkSize = 16 * 1024;
+  constexpr size_t kNumChunks = 4;
+
+  std::string expected;
+  expected.reserve(kChunkSize * kNumChunks);
+  absl::Cord payload;
+  for (size_t c = 0; c < kNumChunks; ++c) {
+    auto chunk = std::make_shared<std::string>(kChunkSize, '\0');
+    for (size_t i = 0; i < kChunkSize; ++i) {
+      (*chunk)[i] = static_cast<char>((c * 131 + i * 17 + 7) & 0xff);
+    }
+    expected.append(*chunk);
+    absl::string_view view(*chunk);
+    payload.Append(
+        absl::MakeCordFromExternal(view, [chunk = std::move(chunk)] {}));
+  }
+
+  ASSERT_FALSE(payload.TryFlat().has_value());
+  ASSERT_EQ(payload.size(), expected.size());
+  size_t num_chunks = 0;
+  for (absl::string_view chunk : payload.Chunks()) {
+    (void)chunk;
+    ++num_chunks;
+  }
+  ASSERT_EQ(num_chunks, kNumChunks);
+
+  auto store = OpenObjectStore("auto", "multi_chunk_write/");
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto write_stamp,
+      kvstore::Write(store, "payload.bin", std::move(payload)).result());
+  EXPECT_FALSE(
+      tensorstore::StorageGeneration::IsUnknown(write_stamp.generation));
+  EXPECT_FALSE(
+      tensorstore::StorageGeneration::IsNoValue(write_stamp.generation));
+
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto read_res, kvstore::Read(store, "payload.bin").result());
+  ASSERT_EQ(read_res.state, kvstore::ReadResult::kValue);
+  EXPECT_EQ(read_res.stamp.generation, write_stamp.generation);
+  EXPECT_EQ(std::string(read_res.value), expected);
+
+  TENSORSTORE_ASSERT_OK(kvstore::Delete(store, "payload.bin"));
+}
+
 }  // namespace

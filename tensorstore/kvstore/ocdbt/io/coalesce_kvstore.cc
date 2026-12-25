@@ -140,10 +140,12 @@ class CoalesceKvStoreDriver final : public kvstore::Driver {
  public:
   explicit CoalesceKvStoreDriver(kvstore::DriverPtr base, size_t threshold,
                                  size_t merged_threshold,
-                                 absl::Duration interval, Executor executor)
+                                 absl::Duration interval, Executor executor,
+                                 size_t hard_merged_threshold)
       : base_(std::move(base)),
         threshold_(threshold),
         merged_threshold_(merged_threshold),
+        hard_merged_threshold_(hard_merged_threshold),
         interval_(interval),
         thread_pool_executor_(std::move(executor)) {}
 
@@ -201,6 +203,7 @@ class CoalesceKvStoreDriver final : public kvstore::Driver {
   kvstore::DriverPtr base_;
   size_t threshold_;
   size_t merged_threshold_;
+  size_t hard_merged_threshold_;
   absl::Duration interval_;
   Executor thread_pool_executor_;
 
@@ -314,6 +317,19 @@ void OnReadComplete(MergeValue merge_values,
   }
 }
 
+bool ExceedsHardMergedThreshold(const OptionalByteRangeRequest& a,
+                                const OptionalByteRangeRequest& b,
+                                size_t hard_merged_threshold) {
+  if (hard_merged_threshold == 0) return false;
+  if (a.exclusive_max == -1 || b.exclusive_max == -1 || a.inclusive_min < 0 ||
+      b.inclusive_min < 0) {
+    return a != b;
+  }
+  const int64_t min_start = std::min(a.inclusive_min, b.inclusive_min);
+  const int64_t max_end = std::max(a.exclusive_max, b.exclusive_max);
+  return static_cast<uint64_t>(max_end - min_start) > hard_merged_threshold;
+}
+
 void CoalesceKvStoreDriver::StartNextRead(
     internal::IntrusivePtr<PendingRead> state_ptr) {
   std::vector<PendingRead::Op> pending;
@@ -384,17 +400,21 @@ void CoalesceKvStoreDriver::StartNextRead(
           });
       merged = MergeValue{};
       merged.options = e.options;
-    } else if (merged.options.byte_range.exclusive_max != -1 &&
-               ((e.options.byte_range.inclusive_min >
-                     merged.options.byte_range.exclusive_max &&
-                 static_cast<size_t>(e.options.byte_range.inclusive_min -
-                                     merged.options.byte_range.exclusive_max) >
-                     threshold_) ||
-                (merged_threshold_ > 0 &&
-                 merged.options.byte_range.size() > merged_threshold_))) {
+    } else if (ExceedsHardMergedThreshold(merged.options.byte_range,
+                                          e.options.byte_range,
+                                          hard_merged_threshold_) ||
+               (merged.options.byte_range.exclusive_max != -1 &&
+                ((e.options.byte_range.inclusive_min >
+                      merged.options.byte_range.exclusive_max &&
+                  static_cast<size_t>(e.options.byte_range.inclusive_min -
+                                      merged.options.byte_range.exclusive_max) >
+                      threshold_) ||
+                 (merged_threshold_ > 0 &&
+                  merged.options.byte_range.size() > merged_threshold_)))) {
       // The distance from the end of the prior read to the beginning of the
-      // next read exceeds threshold_ or the total merged_size exceeds
-      // merged_threshold_, so issue the pending request and start
+      // next read exceeds threshold_, the total merged_size exceeds
+      // merged_threshold_, or the proposed union violates
+      // hard_merged_threshold_, so issue the pending request and start
       // another.
       assert(!merged.subreads.empty());
       auto f = base_->Read(key, merged.options);
@@ -453,14 +473,16 @@ kvstore::DriverPtr MakeCoalesceKvStoreDriver(kvstore::DriverPtr base,
                                              size_t threshold,
                                              size_t merged_threshold,
                                              absl::Duration interval,
-                                             Executor executor) {
+                                             Executor executor,
+                                             size_t hard_merged_threshold) {
   ABSL_LOG_IF(INFO, ocdbt_logging)
       << "Coalescing reads with threshold: " << threshold
       << ", merged_threshold: " << merged_threshold
+      << ", hard_merged_threshold: " << hard_merged_threshold
       << ", interval: " << interval;
   return internal::MakeIntrusivePtr<CoalesceKvStoreDriver>(
       std::move(base), threshold, merged_threshold, interval,
-      std::move(executor));
+      std::move(executor), hard_merged_threshold);
 }
 
 }  // namespace internal_ocdbt

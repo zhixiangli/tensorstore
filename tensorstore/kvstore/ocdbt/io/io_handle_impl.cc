@@ -449,7 +449,9 @@ IoHandle::Ptr MakeIoHandle(
                 read_coalesce_options->max_overhead_bytes_per_request,
                 read_coalesce_options->max_merged_bytes_per_request,
                 read_coalesce_options->max_interval,
-                data_copy_concurrency->executor)
+                data_copy_concurrency->executor,
+                static_cast<size_t>(
+                    read_coalesce_options->hard_max_merged_bytes_per_request))
           : base_kvstore.driver;
   auto impl = internal::MakeIntrusivePtr<IoHandleImpl>();
   impl->base_kvstore_ = base_kvstore;

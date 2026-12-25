@@ -204,6 +204,11 @@ TENSORSTORE_DEFINE_JSON_DEFAULT_BINDER(
             jb::Projection<&OcdbtDriverSpecData::
                                experimental_read_coalescing_merged_bytes>()),
         jb::Member(
+            "experimental_read_coalescing_max_merged_bytes",
+            jb::Projection<
+                &OcdbtDriverSpecData::
+                    experimental_read_coalescing_max_merged_bytes>()),
+        jb::Member(
             "experimental_read_coalescing_interval",
             jb::Projection<
                 &OcdbtDriverSpecData::experimental_read_coalescing_interval>()),
@@ -270,6 +275,8 @@ Future<kvstore::DriverPtr> OcdbtDriverSpec::DoOpen() const {
             spec->data_.experimental_read_coalescing_threshold_bytes;
         driver->experimental_read_coalescing_merged_bytes_ =
             spec->data_.experimental_read_coalescing_merged_bytes;
+        driver->experimental_read_coalescing_max_merged_bytes_ =
+            spec->data_.experimental_read_coalescing_max_merged_bytes;
         driver->experimental_read_coalescing_interval_ =
             spec->data_.experimental_read_coalescing_interval;
         driver->target_data_file_size_ = spec->data_.target_data_file_size;
@@ -278,6 +285,8 @@ Future<kvstore::DriverPtr> OcdbtDriverSpec::DoOpen() const {
         std::optional<ReadCoalesceOptions> read_coalesce_options;
         if (driver->experimental_read_coalescing_threshold_bytes_ ||
             driver->experimental_read_coalescing_merged_bytes_ ||
+            driver->experimental_read_coalescing_max_merged_bytes_.value_or(0) >
+                0 ||
             driver->experimental_read_coalescing_interval_) {
           read_coalesce_options.emplace();
           read_coalesce_options->max_overhead_bytes_per_request =
@@ -288,6 +297,10 @@ Future<kvstore::DriverPtr> OcdbtDriverSpec::DoOpen() const {
               static_cast<int64_t>(
                   driver->experimental_read_coalescing_merged_bytes_.value_or(
                       0));
+          read_coalesce_options->hard_max_merged_bytes_per_request =
+              static_cast<int64_t>(
+                  driver->experimental_read_coalescing_max_merged_bytes_
+                      .value_or(0));
           read_coalesce_options->max_interval =
               driver->experimental_read_coalescing_interval_.value_or(
                   absl::ZeroDuration());
@@ -369,6 +382,8 @@ absl::Status OcdbtDriver::GetBoundSpecData(OcdbtDriverSpecData& spec) const {
       experimental_read_coalescing_threshold_bytes_;
   spec.experimental_read_coalescing_merged_bytes =
       experimental_read_coalescing_merged_bytes_;
+  spec.experimental_read_coalescing_max_merged_bytes =
+      experimental_read_coalescing_max_merged_bytes_;
   spec.experimental_read_coalescing_interval =
       experimental_read_coalescing_interval_;
   spec.target_data_file_size = target_data_file_size_;

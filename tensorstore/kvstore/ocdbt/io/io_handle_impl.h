@@ -46,6 +46,7 @@ struct ReadCoalesceOptions {
   int64_t max_overhead_bytes_per_request;
   int64_t max_merged_bytes_per_request;
   absl::Duration max_interval;
+  int64_t hard_max_merged_bytes_per_request = 0;
 };
 
 /// Returns an `IoHandle` handle based on the specified arguments.

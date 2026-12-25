@@ -86,6 +86,7 @@ struct OcdbtDriverSpecData {
   DataFilePrefixes data_file_prefixes;
   std::optional<size_t> experimental_read_coalescing_threshold_bytes;
   std::optional<size_t> experimental_read_coalescing_merged_bytes;
+  std::optional<size_t> experimental_read_coalescing_max_merged_bytes;
   std::optional<absl::Duration> experimental_read_coalescing_interval;
   std::optional<size_t> target_data_file_size;
   bool assume_config = false;
@@ -102,6 +103,7 @@ struct OcdbtDriverSpecData {
              x.data_copy_concurrency,
              x.experimental_read_coalescing_threshold_bytes,
              x.experimental_read_coalescing_merged_bytes,
+             x.experimental_read_coalescing_max_merged_bytes,
              x.experimental_read_coalescing_interval, x.target_data_file_size,
              x.coordinator, x.version_spec);
   };
@@ -176,6 +178,7 @@ class OcdbtDriver
   DataFilePrefixes data_file_prefixes_;
   std::optional<size_t> experimental_read_coalescing_threshold_bytes_;
   std::optional<size_t> experimental_read_coalescing_merged_bytes_;
+  std::optional<size_t> experimental_read_coalescing_max_merged_bytes_;
   std::optional<absl::Duration> experimental_read_coalescing_interval_;
   std::optional<size_t> target_data_file_size_;
   Context::Resource<OcdbtCoordinatorResource> coordinator_;

@@ -15,6 +15,8 @@
 #ifndef TENSORSTORE_KVSTORE_OCDBT_IO_COALESCE_KVSTORE_H_
 #define TENSORSTORE_KVSTORE_OCDBT_IO_COALESCE_KVSTORE_H_
 
+#include <stddef.h>
+
 #include "tensorstore/kvstore/spec.h"
 #include "tensorstore/util/executor.h"
 
@@ -25,12 +27,16 @@ namespace internal_ocdbt {
 ///
 /// Concurrent reads for the same key may be merged if the ranges are
 /// separated by less than threshold bytes. 1MB may be a reasonable value
-/// for reducing GCS reads in the OCDBT driver.
+/// for reducing GCS reads in the OCDBT driver. When `hard_merged_threshold` is
+/// non-zero, merges whose proposed union exceeds `hard_merged_threshold` bytes
+/// (or that involve distinct unbounded or suffix-length ranges) are skipped,
+/// while single requests exceeding the threshold remain intact.
 kvstore::DriverPtr MakeCoalesceKvStoreDriver(kvstore::DriverPtr base,
                                              size_t threshold,
                                              size_t merged_threshold,
                                              absl::Duration interval,
-                                             Executor executor);
+                                             Executor executor,
+                                             size_t hard_merged_threshold = 0);
 
 }  // namespace internal_ocdbt
 }  // namespace tensorstore
