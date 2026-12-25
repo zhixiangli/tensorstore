@@ -172,6 +172,44 @@ cc_binary(
     deps = [":ffi_api"],
 )
 
+_EXTRA_FFI_TEST_FIXTURES = {
+    "test_ffi_v10.so": ["TEST_FFI_VARIANT_V10"],
+    "test_ffi_v11.so": ["TEST_FFI_VARIANT_V11"],
+    "test_ffi_v13.so": ["TEST_FFI_VARIANT_V13"],
+    "test_ffi_legacy_only.so": ["TEST_FFI_VARIANT_LEGACY_ONLY"],
+    "test_ffi_malformed_v11_null_read_cached.so": [
+        "TEST_FFI_VARIANT_MALFORMED_V11_NULL_READ_CACHED",
+    ],
+    "test_ffi_malformed_v12_null_streaming.so": [
+        "TEST_FFI_VARIANT_MALFORMED_V12_NULL_STREAMING",
+    ],
+    "test_ffi_malformed_partial_tail.so": [
+        "TEST_FFI_VARIANT_MALFORMED_PARTIAL_TAIL",
+    ],
+    "test_ffi_malformed_bad_vtable.so": [
+        "TEST_FFI_VARIANT_MALFORMED_BAD_VTABLE",
+    ],
+    "test_ffi_malformed_v10_oversized.so": [
+        "TEST_FFI_VARIANT_MALFORMED_V10_OVERSIZED",
+    ],
+    "test_ffi_malformed_exceeds_capacity.so": [
+        "TEST_FFI_VARIANT_MALFORMED_EXCEEDS_CAPACITY",
+    ],
+}
+
+[
+    cc_binary(
+        name = name,
+        testonly = True,
+        srcs = ["test_ffi_valid.cc"],
+        defines = defines,
+        linkshared = True,
+        visibility = ["//visibility:private"],
+        deps = [":ffi_api"],
+    )
+    for name, defines in _EXTRA_FFI_TEST_FIXTURES.items()
+]
+
 tensorstore_cc_test(
     name = "ffi_loader_test",
     size = "small",
@@ -179,11 +217,21 @@ tensorstore_cc_test(
     args = [
         "--valid_fixture_so=$(location :test_ffi_valid.so)",
         "--abi_mismatch_fixture_so=$(location :test_ffi_abi_mismatch.so)",
+        "--v10_fixture_so=$(location :test_ffi_v10.so)",
+        "--v11_fixture_so=$(location :test_ffi_v11.so)",
+        "--v13_fixture_so=$(location :test_ffi_v13.so)",
+        "--legacy_only_fixture_so=$(location :test_ffi_legacy_only.so)",
+        "--malformed_v11_null_read_cached_so=$(location :test_ffi_malformed_v11_null_read_cached.so)",
+        "--malformed_v12_null_streaming_so=$(location :test_ffi_malformed_v12_null_streaming.so)",
+        "--malformed_partial_tail_so=$(location :test_ffi_malformed_partial_tail.so)",
+        "--malformed_bad_vtable_so=$(location :test_ffi_malformed_bad_vtable.so)",
+        "--malformed_v10_oversized_so=$(location :test_ffi_malformed_v10_oversized.so)",
+        "--malformed_exceeds_capacity_so=$(location :test_ffi_malformed_exceeds_capacity.so)",
     ],
     data = [
         ":test_ffi_abi_mismatch.so",
         ":test_ffi_valid.so",
-    ],
+    ] + [":" + name for name in _EXTRA_FFI_TEST_FIXTURES],
     deps = [
         ":ffi_api",
         ":ffi_loader",

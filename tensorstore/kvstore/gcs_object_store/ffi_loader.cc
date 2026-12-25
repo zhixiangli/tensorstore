@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -78,6 +79,17 @@ LoaderState& GetLoaderState() {
 
 using GetApiFn = int32_t (*)(uint32_t, ObjectStoreGcsFfiV1*);
 
+struct OpenSymbolResult {
+  GetApiFn fn = nullptr;
+  bool library_opened = false;
+  absl::Status status;
+};
+
+struct LoadAttempt {
+  Result<const ObjectStoreGcsFfiV1*> result;
+  bool library_opened = false;
+};
+
 #if defined(_WIN32)
 
 std::string FormatWindowsError(DWORD error_code) {
@@ -114,27 +126,36 @@ Result<std::wstring> Utf8ToWide(std::string_view utf8) {
   return wide;
 }
 
-Result<GetApiFn> OpenAndLookupSymbol(const std::string& path) {
-  TENSORSTORE_ASSIGN_OR_RETURN(std::wstring wide_path, Utf8ToWide(path));
+OpenSymbolResult OpenAndLookupSymbol(const std::string& path) {
+  auto wide_path = Utf8ToWide(path);
+  if (!wide_path.ok()) {
+    return OpenSymbolResult{nullptr, /*library_opened=*/false,
+                            wide_path.status()};
+  }
   // Intentionally never FreeLibrary()-ed: keeps Tokio runtime and absl::Cord
   // external buffer deleters valid for process lifetime.
-  HMODULE handle = LoadLibraryExW(wide_path.c_str(), nullptr, 0);
+  HMODULE handle = LoadLibraryExW(wide_path->c_str(), nullptr, 0);
   if (handle == nullptr) {
     const std::string os_err = FormatWindowsError(GetLastError());
-    return absl::FailedPreconditionError(absl::StrFormat(
-        "Failed to load object_store_gcs FFI library '%s': %s. Set %s or "
-        "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
-        path, os_err, kEnvVarName, kDefaultLibraryName));
+    return OpenSymbolResult{
+        nullptr, /*library_opened=*/false,
+        absl::FailedPreconditionError(absl::StrFormat(
+            "Failed to load object_store_gcs FFI library '%s': %s. Set %s or "
+            "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
+            path, os_err, kEnvVarName, kDefaultLibraryName))};
   }
   FARPROC sym = GetProcAddress(handle, kGetApiSymbol.data());
   if (sym == nullptr) {
     const std::string os_err = FormatWindowsError(GetLastError());
-    return absl::FailedPreconditionError(absl::StrFormat(
-        "Loaded '%s' but failed to resolve symbol '%s': %s. Verify %s points "
-        "to a valid %s build.",
-        path, kGetApiSymbol, os_err, kEnvVarName, kDefaultLibraryName));
+    return OpenSymbolResult{
+        nullptr, /*library_opened=*/true,
+        absl::FailedPreconditionError(absl::StrFormat(
+            "Loaded '%s' but failed to resolve symbol '%s': %s. Verify %s "
+            "points to a valid %s build.",
+            path, kGetApiSymbol, os_err, kEnvVarName, kDefaultLibraryName))};
   }
-  return reinterpret_cast<GetApiFn>(sym);
+  return OpenSymbolResult{reinterpret_cast<GetApiFn>(sym),
+                          /*library_opened=*/true, absl::OkStatus()};
 }
 
 std::optional<std::string> GetSiblingLibraryPath() {
@@ -167,29 +188,34 @@ std::optional<std::string> GetSiblingLibraryPath() {
 
 #else  // POSIX
 
-Result<GetApiFn> OpenAndLookupSymbol(const std::string& path) {
+OpenSymbolResult OpenAndLookupSymbol(const std::string& path) {
   // Intentionally never dlclose()-ed: keeps Tokio runtime and absl::Cord
   // external buffer deleters valid for process lifetime.
   void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
     const char* err = dlerror();
-    return absl::FailedPreconditionError(absl::StrFormat(
-        "Failed to load object_store_gcs FFI library '%s': %s. Set %s or "
-        "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
-        path, err != nullptr ? err : "unknown dlopen error", kEnvVarName,
-        kDefaultLibraryName));
+    return OpenSymbolResult{
+        nullptr, /*library_opened=*/false,
+        absl::FailedPreconditionError(absl::StrFormat(
+            "Failed to load object_store_gcs FFI library '%s': %s. Set %s or "
+            "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
+            path, err != nullptr ? err : "unknown dlopen error", kEnvVarName,
+            kDefaultLibraryName))};
   }
   dlerror();  // Clear any prior error state.
   void* sym = dlsym(handle, kGetApiSymbol.data());
   const char* sym_err = dlerror();
   if (sym == nullptr || sym_err != nullptr) {
-    return absl::FailedPreconditionError(absl::StrFormat(
-        "Loaded '%s' but failed to resolve symbol '%s': %s. Verify %s points "
-        "to a valid %s build.",
-        path, kGetApiSymbol, sym_err != nullptr ? sym_err : "symbol is null",
-        kEnvVarName, kDefaultLibraryName));
+    return OpenSymbolResult{
+        nullptr, /*library_opened=*/true,
+        absl::FailedPreconditionError(absl::StrFormat(
+            "Loaded '%s' but failed to resolve symbol '%s': %s. Verify %s "
+            "points to a valid %s build.",
+            path, kGetApiSymbol, sym_err != nullptr ? sym_err : "symbol is null",
+            kEnvVarName, kDefaultLibraryName))};
   }
-  return reinterpret_cast<GetApiFn>(sym);
+  return OpenSymbolResult{reinterpret_cast<GetApiFn>(sym),
+                          /*library_opened=*/true, absl::OkStatus()};
 }
 
 std::optional<std::string> GetSiblingLibraryPath() {
@@ -209,6 +235,49 @@ std::optional<std::string> GetSiblingLibraryPath() {
 
 #endif
 
+constexpr size_t kAbi10End =
+    offsetof(ObjectStoreGcsFfiV1, buffer_free) +
+    sizeof(ObjectStoreGcsFfiV1::buffer_free);
+constexpr size_t kAbi11End =
+    offsetof(ObjectStoreGcsFfiV1, read_cached) +
+    sizeof(ObjectStoreGcsFfiV1::read_cached);
+constexpr size_t kAbi12End =
+    offsetof(ObjectStoreGcsFfiV1, streaming) +
+    sizeof(ObjectStoreGcsFfiV1::streaming);
+
+absl::Status ValidateOsgVtable(std::string_view path, const OsgVtable* vtable) {
+  if (vtable == nullptr) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "object_store_gcs FFI library '%s' returned null ABI 1.2 streaming "
+        "vtable.",
+        path));
+  }
+  if (vtable->abi_version != OBJECT_STORE_GCS_ABI_VERSION) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "object_store_gcs FFI library '%s' returned incompatible streaming "
+        "OsgVtable abi_version %u, expected %u.",
+        path, vtable->abi_version, OBJECT_STORE_GCS_ABI_VERSION));
+  }
+  if (vtable->struct_size < sizeof(OsgVtable)) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "object_store_gcs FFI library '%s' returned truncated streaming "
+        "OsgVtable struct_size %u, expected at least %zu.",
+        path, vtable->struct_size, sizeof(OsgVtable)));
+  }
+  if (vtable->status_free == nullptr || vtable->runtime_create == nullptr ||
+      vtable->runtime_pid == nullptr || vtable->runtime_destroy == nullptr ||
+      vtable->open_read == nullptr ||
+      vtable->read_stream_next_chunk == nullptr ||
+      vtable->chunk_release == nullptr ||
+      vtable->read_stream_close == nullptr) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "object_store_gcs FFI library '%s' returned streaming OsgVtable with "
+        "null function pointer.",
+        path));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ValidateFfiApiTable(std::string_view path,
                                  const ObjectStoreGcsFfiV1& api) {
   if (api.abi_major != OBJECT_STORE_GCS_FFI_ABI_MAJOR) {
@@ -217,13 +286,12 @@ absl::Status ValidateFfiApiTable(std::string_view path,
         "got %u.%u.",
         path, OBJECT_STORE_GCS_FFI_ABI_MAJOR, api.abi_major, api.abi_minor));
   }
-  // ABI 1.0 ends immediately before the optional cacheable read entry.
-  constexpr size_t kV1Size = offsetof(ObjectStoreGcsFfiV1, read_cached);
-  if (api.struct_size < kV1Size) {
+  if (api.struct_size < kAbi10End ||
+      api.struct_size > sizeof(ObjectStoreGcsFfiV1)) {
     return absl::FailedPreconditionError(absl::StrFormat(
-        "Incompatible object_store_gcs FFI struct_size in '%s': expected at "
-        "least %zu, got %zu.",
-        path, kV1Size, api.struct_size));
+        "Incompatible object_store_gcs FFI struct_size in '%s': expected "
+        "between %zu and %zu, got %zu.",
+        path, kAbi10End, sizeof(ObjectStoreGcsFfiV1), api.struct_size));
   }
   const auto check_fn = [&](const void* fn,
                             std::string_view name) -> absl::Status {
@@ -253,15 +321,46 @@ absl::Status ValidateFfiApiTable(std::string_view path,
       check_fn(reinterpret_cast<const void*>(api.op_destroy), "op_destroy"));
   TENSORSTORE_RETURN_IF_ERROR(
       check_fn(reinterpret_cast<const void*>(api.buffer_free), "buffer_free"));
+
+  if (api.abi_minor == 0) {
+    if (api.struct_size != kAbi10End) {
+      return absl::FailedPreconditionError(absl::StrFormat(
+          "Malformed ABI 1.0 object_store_gcs FFI table in '%s': struct_size "
+          "%zu != %zu.",
+          path, api.struct_size, kAbi10End));
+    }
+    return absl::OkStatus();
+  }
+  if (api.abi_minor == 1) {
+    if (api.struct_size != kAbi11End) {
+      return absl::FailedPreconditionError(absl::StrFormat(
+          "Malformed ABI 1.1 object_store_gcs FFI tail in '%s': struct_size "
+          "%zu != %zu.",
+          path, api.struct_size, kAbi11End));
+    }
+    TENSORSTORE_RETURN_IF_ERROR(
+        check_fn(reinterpret_cast<const void*>(api.read_cached), "read_cached"));
+    return absl::OkStatus();
+  }
+  // abi_minor >= 2: caller passed sizeof(ObjectStoreGcsFfiV1) == kAbi12End.
+  if (api.struct_size != kAbi12End) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "Malformed ABI 1.%u object_store_gcs FFI tail in '%s': struct_size "
+        "%zu != %zu.",
+        api.abi_minor, path, api.struct_size, kAbi12End));
+  }
+  TENSORSTORE_RETURN_IF_ERROR(
+      check_fn(reinterpret_cast<const void*>(api.read_cached), "read_cached"));
+  TENSORSTORE_RETURN_IF_ERROR(ValidateOsgVtable(path, api.streaming));
   return absl::OkStatus();
 }
 
-}  // namespace
-
-Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path) {
+LoadAttempt LoadFfiApiFromPathInternal(std::string_view path) {
   if (path.empty()) {
-    return absl::InvalidArgumentError(
-        "object_store_gcs FFI library path must not be empty");
+    return LoadAttempt{
+        absl::InvalidArgumentError(
+            "object_store_gcs FFI library path must not be empty"),
+        /*library_opened=*/false};
   }
 
   auto& state = GetLoaderState();
@@ -269,29 +368,92 @@ Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path) {
 
   if (auto it = state.loaded_by_path.find(path);
       it != state.loaded_by_path.end()) {
-    return it->second.get();
+    return LoadAttempt{it->second.get(), /*library_opened=*/true};
   }
 
   std::string path_str(path);
-  TENSORSTORE_ASSIGN_OR_RETURN(GetApiFn get_api, OpenAndLookupSymbol(path_str));
+  OpenSymbolResult opened = OpenAndLookupSymbol(path_str);
+  if (!opened.status.ok()) {
+    return LoadAttempt{std::move(opened.status), opened.library_opened};
+  }
 
   auto api = std::make_unique<ObjectStoreGcsFfiV1>();
   *api = {};
   api->struct_size = sizeof(ObjectStoreGcsFfiV1);
-  const int32_t rc = get_api(OBJECT_STORE_GCS_FFI_ABI_MAJOR, api.get());
+  const int32_t rc = opened.fn(OBJECT_STORE_GCS_FFI_ABI_MAJOR, api.get());
   if (rc != OBJECT_STORE_GCS_STATUS_OK) {
-    return absl::FailedPreconditionError(absl::StrFormat(
-        "Incompatible object_store_gcs FFI library ABI at '%s': expected ABI "
-        "major %u, library reported %u.%u (status_code=%d). Verify %s or "
-        "--tensorstore_gcs_object_store_ffi_lib points to a matching build.",
-        path_str, OBJECT_STORE_GCS_FFI_ABI_MAJOR, api->abi_major,
-        api->abi_minor, rc, kEnvVarName));
+    return LoadAttempt{
+        absl::FailedPreconditionError(absl::StrFormat(
+            "Incompatible object_store_gcs FFI library ABI at '%s': expected "
+            "ABI major %u, library reported %u.%u (status_code=%d). Verify %s "
+            "or --tensorstore_gcs_object_store_ffi_lib points to a matching "
+            "build.",
+            path_str, OBJECT_STORE_GCS_FFI_ABI_MAJOR, api->abi_major,
+            api->abi_minor, rc, kEnvVarName)),
+        /*library_opened=*/true};
   }
-  TENSORSTORE_RETURN_IF_ERROR(ValidateFfiApiTable(path_str, *api));
+  if (absl::Status valid = ValidateFfiApiTable(path_str, *api); !valid.ok()) {
+    return LoadAttempt{std::move(valid), /*library_opened=*/true};
+  }
 
   const ObjectStoreGcsFfiV1* ptr = api.get();
   state.loaded_by_path.emplace(std::move(path_str), std::move(api));
-  return ptr;
+  return LoadAttempt{ptr, /*library_opened=*/true};
+}
+
+}  // namespace
+
+bool HasCachedRead(const ObjectStoreGcsFfiV1& api) {
+  return api.abi_major == OBJECT_STORE_GCS_FFI_ABI_MAJOR &&
+         api.abi_minor >= 1 && api.struct_size >= kAbi11End &&
+         api.read_cached != nullptr;
+}
+
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path) {
+  return LoadFfiApiFromPathInternal(path).result;
+}
+
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
+    const std::vector<std::string_view>& paths) {
+  if (paths.empty()) {
+    return absl::InvalidArgumentError(
+        "object_store_gcs FFI library search path list must not be empty");
+  }
+  std::vector<absl::Status> open_errors;
+  open_errors.reserve(paths.size());
+  for (std::string_view candidate : paths) {
+    LoadAttempt attempt = LoadFfiApiFromPathInternal(candidate);
+    if (attempt.result.ok()) {
+      return attempt.result;
+    }
+    // Never silently switch to a later library if this candidate was opened
+    // and failed symbol lookup, ABI handshake, or table/tail validation.
+    if (attempt.library_opened) {
+      return attempt.result;
+    }
+    open_errors.push_back(attempt.result.status());
+  }
+  if (open_errors.size() == 1) {
+    return open_errors.front();
+  }
+  if (open_errors.size() == 2) {
+    return absl::FailedPreconditionError(absl::StrFormat(
+        "Unable to load object_store_gcs FFI library from default search (%s) "
+        "or sibling path (%s). Set %s or "
+        "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
+        open_errors[0].message(), open_errors[1].message(), kEnvVarName,
+        kDefaultLibraryName));
+  }
+  std::string joined;
+  for (size_t i = 0; i < open_errors.size(); ++i) {
+    if (i > 0) joined += "; ";
+    joined += std::string(open_errors[i].message());
+  }
+  return absl::FailedPreconditionError(absl::StrFormat(
+      "Unable to load object_store_gcs FFI library from %zu search paths "
+      "(%s). Set %s or --tensorstore_gcs_object_store_ffi_lib to the path of "
+      "%s.",
+      open_errors.size(), joined, kEnvVarName, kDefaultLibraryName));
 }
 
 Result<const ObjectStoreGcsFfiV1*> GetFfiApi() {
@@ -311,28 +473,13 @@ Result<const ObjectStoreGcsFfiV1*> GetFfiApi() {
     return LoadFfiApiFromPath(*configured);
   }
 
-  // Default shared library search path.
-  auto default_result = LoadFfiApiFromPath(kDefaultLibraryName);
-  if (default_result.ok()) {
-    return default_result;
+  std::vector<std::string_view> candidates;
+  candidates.push_back(kDefaultLibraryName);
+  std::optional<std::string> sibling = GetSiblingLibraryPath();
+  if (sibling.has_value() && *sibling != kDefaultLibraryName) {
+    candidates.push_back(*sibling);
   }
-
-  // Sibling directory next to the current shared module / executable.
-  if (auto sibling = GetSiblingLibraryPath();
-      sibling.has_value() && *sibling != kDefaultLibraryName) {
-    auto sibling_result = LoadFfiApiFromPath(*sibling);
-    if (sibling_result.ok()) {
-      return sibling_result;
-    }
-    return absl::FailedPreconditionError(absl::StrFormat(
-        "Unable to load object_store_gcs FFI library from default search (%s) "
-        "or sibling path (%s). Set %s or "
-        "--tensorstore_gcs_object_store_ffi_lib to the path of %s.",
-        default_result.status().message(), sibling_result.status().message(),
-        kEnvVarName, kDefaultLibraryName));
-  }
-
-  return default_result;
+  return LoadFfiApiFromSearchPaths(candidates);
 }
 
 ScopedTestFfiApi::ScopedTestFfiApi(const ObjectStoreGcsFfiV1* api) {

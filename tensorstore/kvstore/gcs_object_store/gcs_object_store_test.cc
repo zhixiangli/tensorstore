@@ -74,6 +74,7 @@ using ::tensorstore::internal::KeyValueStoreOpsTestParameters;
 using ::tensorstore::internal::MatchesKvsReadResult;
 using ::tensorstore::internal::MatchesKvsReadResultNotFound;
 using ::tensorstore::internal::MatchesListEntry;
+using ::tensorstore::internal_gcs_object_store::HasCachedRead;
 using ::tensorstore::internal_gcs_object_store::ScopedTestFfiApi;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -906,19 +907,56 @@ TEST(GcsObjectStoreTest, CacheableReadDoesNotClaimFreshValidation) {
   EXPECT_EQ(mock.cacheable_reads(), before + 1);
 }
 
+TEST(GcsObjectStoreTest, Abi11KeepsCachedRead) {
+  auto& mock = GetGlobalMock();
+  auto v11 = *mock.api();
+  v11.abi_minor = 1;
+  v11.struct_size =
+      offsetof(ObjectStoreGcsFfiV1, read_cached) + sizeof(v11.read_cached);
+  v11.streaming = nullptr;
+  ASSERT_LT(v11.struct_size, sizeof(ObjectStoreGcsFfiV1));
+  EXPECT_TRUE(HasCachedRead(v11));
+
+  ScopedTestFfiApi guard(&v11);
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store, kvstore::Open({{"driver", "gcs_object_store"},
+                                 {"bucket", "abi11-bucket"}})
+                      .result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written, kvstore::Write(store, "k", absl::Cord("v11")).result());
+  const int before = mock.cacheable_reads();
+  kvstore::ReadOptions options;
+  options.staleness_bound = absl::InfinitePast();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto cached,
+                                   kvstore::Read(store, "k", options).result());
+  EXPECT_EQ(cached.value, absl::Cord("v11"));
+  EXPECT_EQ(cached.stamp.time, absl::FromUnixNanos(123456789));
+  EXPECT_EQ(mock.cacheable_reads(), before + 1);
+  EXPECT_GT(written.time, absl::FromUnixNanos(123456789));
+}
+
 TEST(GcsObjectStoreTest, OldApiFallsBackToFreshRead) {
   auto& mock = GetGlobalMock();
   auto legacy = *mock.api();
   legacy.struct_size = offsetof(ObjectStoreGcsFfiV1, read_cached);
   legacy.abi_minor = 0;
+  legacy.read_cached = nullptr;
+  legacy.streaming = nullptr;
+  EXPECT_FALSE(HasCachedRead(legacy));
   ScopedTestFfiApi guard(&legacy);
   TENSORSTORE_ASSERT_OK_AND_ASSIGN(
       auto store, kvstore::Open({{"driver", "gcs_object_store"},
                                  {"bucket", "legacy-bucket"}})
                       .result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written, kvstore::Write(store, "k", absl::Cord("v10")).result());
   const int before = mock.cacheable_reads();
   kvstore::ReadOptions options;
   options.staleness_bound = absl::InfinitePast();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto live,
+                                   kvstore::Read(store, "k", options).result());
+  EXPECT_EQ(live.value, absl::Cord("v10"));
+  EXPECT_GE(live.stamp.time, written.time);
   EXPECT_THAT(kvstore::Read(store, "absent", options).result(),
               MatchesKvsReadResultNotFound());
   EXPECT_EQ(mock.cacheable_reads(), before);

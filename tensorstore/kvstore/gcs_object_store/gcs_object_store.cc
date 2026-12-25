@@ -361,9 +361,7 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
                options.generation_conditions.if_equal) &&
            StorageGeneration::IsUnknown(
                options.generation_conditions.if_not_equal) &&
-           api->abi_minor >= 1 &&
-           api->struct_size >= sizeof(ObjectStoreGcsFfiV1) &&
-           api->read_cached != nullptr;
+           HasCachedRead(*api);
   }
 
   static void OnComplete(void* user_data, int32_t status_code,

@@ -35,6 +35,26 @@ ABSL_FLAG(std::string, valid_fixture_so, "",
           "Path to valid test FFI shared library fixture.");
 ABSL_FLAG(std::string, abi_mismatch_fixture_so, "",
           "Path to ABI-mismatch test FFI shared library fixture.");
+ABSL_FLAG(std::string, v10_fixture_so, "",
+          "Path to valid ABI 1.0 test FFI shared library fixture.");
+ABSL_FLAG(std::string, v11_fixture_so, "",
+          "Path to valid ABI 1.1 test FFI shared library fixture.");
+ABSL_FLAG(std::string, v13_fixture_so, "",
+          "Path to valid ABI 1.3 test FFI shared library fixture.");
+ABSL_FLAG(std::string, legacy_only_fixture_so, "",
+          "Path to legacy vtable-only test FFI shared library fixture.");
+ABSL_FLAG(std::string, malformed_v11_null_read_cached_so, "",
+          "Path to malformed ABI 1.1 (null read_cached) fixture.");
+ABSL_FLAG(std::string, malformed_v12_null_streaming_so, "",
+          "Path to malformed ABI 1.2 (null streaming) fixture.");
+ABSL_FLAG(std::string, malformed_partial_tail_so, "",
+          "Path to malformed partial-tail fixture.");
+ABSL_FLAG(std::string, malformed_bad_vtable_so, "",
+          "Path to malformed bad OsgVtable fixture.");
+ABSL_FLAG(std::string, malformed_v10_oversized_so, "",
+          "Path to malformed ABI 1.0 oversized fixture.");
+ABSL_FLAG(std::string, malformed_exceeds_capacity_so, "",
+          "Path to malformed exceeds-capacity fixture.");
 
 namespace {
 
@@ -46,7 +66,9 @@ using ::tensorstore::internal_gcs_object_store::DecodeStorageGeneration;
 using ::tensorstore::internal_gcs_object_store::EncodeGenerationPrecondition;
 using ::tensorstore::internal_gcs_object_store::FfiStatusToAbslStatus;
 using ::tensorstore::internal_gcs_object_store::GetFfiApi;
+using ::tensorstore::internal_gcs_object_store::HasCachedRead;
 using ::tensorstore::internal_gcs_object_store::LoadFfiApiFromPath;
+using ::tensorstore::internal_gcs_object_store::LoadFfiApiFromSearchPaths;
 using ::tensorstore::internal_gcs_object_store::ScopedTestFfiApi;
 using ::tensorstore::internal_gcs_object_store::ValidateByteRangeRequest;
 using ::testing::AllOf;
@@ -144,6 +166,159 @@ TEST(FfiLoaderTest, EnvVarOverridesAndFailsFast) {
     ASSERT_NE(api, nullptr);
     EXPECT_EQ(api->abi_major, OBJECT_STORE_GCS_FFI_ABI_MAJOR);
   }
+}
+
+// Compile-time ABI layout guards matching R/ffi/include/object_store_gcs*.h.
+static_assert(OBJECT_STORE_GCS_FFI_ABI_MAJOR == 1u,
+              "OBJECT_STORE_GCS_FFI_ABI_MAJOR mismatch");
+static_assert(OBJECT_STORE_GCS_FFI_ABI_MINOR == 2u,
+              "OBJECT_STORE_GCS_FFI_ABI_MINOR mismatch");
+static_assert(offsetof(ObjectStoreGcsFfiV1, struct_size) == 0,
+              "ObjectStoreGcsFfiV1.struct_size offset mismatch");
+static_assert(offsetof(ObjectStoreGcsFfiV1, read_cached) ==
+                  offsetof(ObjectStoreGcsFfiV1, buffer_free) +
+                      sizeof(ObjectStoreGcsFfiV1::buffer_free),
+              "ObjectStoreGcsFfiV1.read_cached offset mismatch");
+static_assert(offsetof(ObjectStoreGcsFfiV1, streaming) ==
+                  offsetof(ObjectStoreGcsFfiV1, read_cached) +
+                      sizeof(ObjectStoreGcsFfiV1::read_cached),
+              "ObjectStoreGcsFfiV1.streaming offset mismatch");
+static_assert(sizeof(ObjectStoreGcsFfiV1) ==
+                  offsetof(ObjectStoreGcsFfiV1, streaming) +
+                      sizeof(ObjectStoreGcsFfiV1::streaming),
+              "ObjectStoreGcsFfiV1 size mismatch");
+static_assert(offsetof(OsgVtable, abi_version) == 0,
+              "OsgVtable.abi_version offset mismatch");
+static_assert(offsetof(OsgVtable, struct_size) == sizeof(uint32_t),
+              "OsgVtable.struct_size offset mismatch");
+static_assert(sizeof(OsgVtable) ==
+                  offsetof(OsgVtable, read_stream_close) +
+                      sizeof(OsgVtable::read_stream_close),
+              "OsgVtable size mismatch");
+
+TEST(FfiLoaderTest, Abi11KeepsCachedRead) {
+  constexpr size_t kAbi10End = offsetof(ObjectStoreGcsFfiV1, buffer_free) +
+                               sizeof(ObjectStoreGcsFfiV1::buffer_free);
+  constexpr size_t kAbi11End = offsetof(ObjectStoreGcsFfiV1, read_cached) +
+                               sizeof(ObjectStoreGcsFfiV1::read_cached);
+  constexpr size_t kAbi12End = offsetof(ObjectStoreGcsFfiV1, streaming) +
+                               sizeof(ObjectStoreGcsFfiV1::streaming);
+
+  // Valid ABI 1.1 library reports struct_size == kAbi11End (< sizeof 1.2) and
+  // keeps cached reads enabled.
+  {
+    const std::string path = absl::GetFlag(FLAGS_v11_fixture_so);
+    ASSERT_FALSE(path.empty());
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                     LoadFfiApiFromPath(path));
+    ASSERT_NE(api, nullptr);
+    EXPECT_EQ(api->abi_major, OBJECT_STORE_GCS_FFI_ABI_MAJOR);
+    EXPECT_EQ(api->abi_minor, 1u);
+    EXPECT_EQ(api->struct_size, kAbi11End);
+    EXPECT_LT(api->struct_size, sizeof(ObjectStoreGcsFfiV1));
+    EXPECT_NE(api->read_cached, nullptr);
+    EXPECT_EQ(api->streaming, nullptr);
+    EXPECT_TRUE(HasCachedRead(*api));
+  }
+
+  // Valid ABI 1.0 library disables cached reads cleanly.
+  {
+    const std::string path = absl::GetFlag(FLAGS_v10_fixture_so);
+    ASSERT_FALSE(path.empty());
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                     LoadFfiApiFromPath(path));
+    ASSERT_NE(api, nullptr);
+    EXPECT_EQ(api->abi_major, OBJECT_STORE_GCS_FFI_ABI_MAJOR);
+    EXPECT_EQ(api->abi_minor, 0u);
+    EXPECT_EQ(api->struct_size, kAbi10End);
+    EXPECT_EQ(api->read_cached, nullptr);
+    EXPECT_FALSE(HasCachedRead(*api));
+  }
+
+  // Valid ABI 1.2 and future ABI 1.3 libraries keep cached reads enabled.
+  {
+    const std::string path = absl::GetFlag(FLAGS_valid_fixture_so);
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                     LoadFfiApiFromPath(path));
+    EXPECT_EQ(api->abi_minor, 2u);
+    EXPECT_EQ(api->struct_size, kAbi12End);
+    EXPECT_TRUE(HasCachedRead(*api));
+    EXPECT_NE(api->streaming, nullptr);
+  }
+  {
+    const std::string path = absl::GetFlag(FLAGS_v13_fixture_so);
+    ASSERT_FALSE(path.empty());
+    TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
+                                     LoadFfiApiFromPath(path));
+    EXPECT_EQ(api->abi_minor, 3u);
+    EXPECT_EQ(api->struct_size, kAbi12End);
+    EXPECT_TRUE(HasCachedRead(*api));
+    EXPECT_NE(api->streaming, nullptr);
+  }
+
+  // Direct HasCachedRead boundary checks.
+  ObjectStoreGcsFfiV1 bad = {};
+  bad.abi_major = 2u;
+  bad.abi_minor = 1u;
+  bad.struct_size = kAbi11End;
+  bad.read_cached = reinterpret_cast<decltype(bad.read_cached)>(1);
+  EXPECT_FALSE(HasCachedRead(bad));
+
+  bad.abi_major = 1u;
+  bad.struct_size = kAbi11End - 1;
+  EXPECT_FALSE(HasCachedRead(bad));
+}
+
+TEST(FfiLoaderTest, MalformedTailRejected) {
+  const std::string valid_path = absl::GetFlag(FLAGS_valid_fixture_so);
+  ASSERT_FALSE(valid_path.empty());
+
+  const std::string malformed_paths[] = {
+      absl::GetFlag(FLAGS_malformed_v11_null_read_cached_so),
+      absl::GetFlag(FLAGS_malformed_v12_null_streaming_so),
+      absl::GetFlag(FLAGS_malformed_partial_tail_so),
+      absl::GetFlag(FLAGS_malformed_bad_vtable_so),
+      absl::GetFlag(FLAGS_malformed_v10_oversized_so),
+      absl::GetFlag(FLAGS_malformed_exceeds_capacity_so),
+  };
+
+  for (const std::string& bad_path : malformed_paths) {
+    SCOPED_TRACE(bad_path);
+    ASSERT_FALSE(bad_path.empty());
+    EXPECT_THAT(LoadFfiApiFromPath(bad_path),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    // An invalid negotiated table must NOT silently switch to a fallback
+    // library.
+    EXPECT_THAT(LoadFfiApiFromSearchPaths({bad_path, valid_path}),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    // Explicit env override also fails fast without switching libraries.
+    ScopedEnvVar env("OBJECT_STORE_GCS_FFI_LIB", bad_path);
+    EXPECT_THAT(GetFfiApi(), StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
+
+  // Incompatible major and legacy-only (missing handshake symbol) also fail
+  // without silently switching to a fallback library.
+  const std::string abi_mismatch_path =
+      absl::GetFlag(FLAGS_abi_mismatch_fixture_so);
+  ASSERT_FALSE(abi_mismatch_path.empty());
+  EXPECT_THAT(LoadFfiApiFromSearchPaths({abi_mismatch_path, valid_path}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  const std::string legacy_only_path =
+      absl::GetFlag(FLAGS_legacy_only_fixture_so);
+  ASSERT_FALSE(legacy_only_path.empty());
+  EXPECT_THAT(LoadFfiApiFromPath(legacy_only_path),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(LoadFfiApiFromSearchPaths({legacy_only_path, valid_path}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Missing (unopenable) primary candidate DOES fall back to valid secondary.
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      const ObjectStoreGcsFfiV1* fallback_api,
+      LoadFfiApiFromSearchPaths(
+          {"/nonexistent/primary_missing.so", valid_path}));
+  ASSERT_NE(fallback_api, nullptr);
+  EXPECT_TRUE(HasCachedRead(*fallback_api));
 }
 
 TEST(FfiLoaderTest, ScopedTestFfiApiOverridesAndRestores) {

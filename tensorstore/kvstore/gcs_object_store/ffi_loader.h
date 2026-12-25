@@ -16,12 +16,17 @@
 #define TENSORSTORE_KVSTORE_GCS_OBJECT_STORE_FFI_LOADER_H_
 
 #include <string_view>
+#include <vector>
 
 #include "tensorstore/kvstore/gcs_object_store/ffi_api.h"
 #include "tensorstore/util/result.h"
 
 namespace tensorstore {
 namespace internal_gcs_object_store {
+
+/// Returns true if `api` advertises ABI 1.1+ with a populated `read_cached`
+/// slot within `api.struct_size`.
+bool HasCachedRead(const ObjectStoreGcsFfiV1& api);
 
 /// Returns the process-wide `ObjectStoreGcsFfiV1` function table.
 ///
@@ -41,6 +46,13 @@ Result<const ObjectStoreGcsFfiV1*> GetFfiApi();
 /// Loads and validates `ObjectStoreGcsFfiV1` from `path`, caching successful
 /// loads process-wide keyed by `path`.
 Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path);
+
+/// Loads and validates `ObjectStoreGcsFfiV1` from the first openable candidate
+/// in `paths`. Only falls through when a candidate cannot be opened; an opened
+/// library with a missing symbol, ABI mismatch, or malformed table fails
+/// immediately without switching libraries.
+Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromSearchPaths(
+    const std::vector<std::string_view>& paths);
 
 /// RAII test hook that overrides `GetFfiApi()` for the lifetime of this guard
 /// and restores the previous override on destruction.

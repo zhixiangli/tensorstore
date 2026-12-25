@@ -1,3 +1,145 @@
+#ifndef OBJECT_STORE_GCS_H_
+#define OBJECT_STORE_GCS_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define OBJECT_STORE_GCS_ABI_VERSION 1u
+
+/* Canonical status codes matching gRPC / absl::StatusCode. */
+enum {
+  OSG_STATUS_OK = 0,
+  OSG_STATUS_CANCELLED = 1,
+  OSG_STATUS_UNKNOWN = 2,
+  OSG_STATUS_INVALID_ARGUMENT = 3,
+  OSG_STATUS_DEADLINE_EXCEEDED = 4,
+  OSG_STATUS_NOT_FOUND = 5,
+  OSG_STATUS_ALREADY_EXISTS = 6,
+  OSG_STATUS_PERMISSION_DENIED = 7,
+  OSG_STATUS_RESOURCE_EXHAUSTED = 8,
+  OSG_STATUS_FAILED_PRECONDITION = 9,
+  OSG_STATUS_ABORTED = 10,
+  OSG_STATUS_OUT_OF_RANGE = 11,
+  OSG_STATUS_UNIMPLEMENTED = 12,
+  OSG_STATUS_INTERNAL = 13,
+  OSG_STATUS_UNAVAILABLE = 14,
+  OSG_STATUS_DATA_LOSS = 15,
+  OSG_STATUS_UNAUTHENTICATED = 16
+};
+
+/* Range selection for OsgOpenReadRequest:
+ * - OSG_RANGE_BOUNDED requires range_start < range_end (else OSG_STATUS_INVALID_ARGUMENT).
+ * - Offset/bounded starts at or past object_size return OSG_STATUS_OUT_OF_RANGE.
+ * - OSG_RANGE_SUFFIX with suffix_length == 0 returns an empty read (OSG_STATUS_OK). */
+typedef enum OsgRangeKind {
+  OSG_RANGE_FULL = 0,
+  OSG_RANGE_OFFSET = 1,
+  OSG_RANGE_BOUNDED = 2,
+  OSG_RANGE_SUFFIX = 3
+} OsgRangeKind;
+
+typedef struct OsgRuntime OsgRuntime;
+typedef struct OsgReadStream OsgReadStream;
+
+typedef struct OsgStatus {
+  int32_t code;
+  const char* message;
+  size_t message_len;
+} OsgStatus;
+
+/* Options for runtime_create:
+ * - struct_size must equal sizeof(OsgRuntimeOptions).
+ * - worker_threads == 0 uses the runtime default (or GCS_OBJECT_STORE_WORKER_THREADS);
+ *   values > 1024 fail with OSG_STATUS_INVALID_ARGUMENT.
+ * - user_agent (when user_agent_len > 0) must be valid HTTP header field-value
+ *   ASCII (printable ASCII 0x20..0x7E or HTAB 0x09).
+ * - OsgRuntime is bound to the creating process PID and returns
+ *   OSG_STATUS_FAILED_PRECONDITION if called after fork(). */
+typedef struct OsgRuntimeOptions {
+  uint32_t struct_size;
+  uint32_t worker_threads;
+  const char* user_agent;
+  size_t user_agent_len;
+} OsgRuntimeOptions;
+
+/* Request for open_read:
+ * - struct_size must equal sizeof(OsgOpenReadRequest).
+ * - reserved0 and all bytes of reserved must be 0.
+ * - bucket must be a bare GCS bucket name (no "gs://", "/", "?", "#", or whitespace).
+ * - object must be a valid canonical GCS object path accepted verbatim by Path::parse.
+ * - generation must be > 0 when has_generation != 0. */
+typedef struct OsgOpenReadRequest {
+  uint32_t struct_size;
+  uint32_t reserved0;
+  const char* bucket;
+  size_t bucket_len;
+  const char* object;
+  size_t object_len;
+  int64_t generation;
+  uint8_t has_generation;
+  uint8_t range_kind;
+  uint8_t reserved[6];
+  uint64_t range_start;
+  uint64_t range_end;
+  uint64_t suffix_length;
+} OsgOpenReadRequest;
+
+/* IN/OUT metadata for open_read:
+ * - Caller must initialize struct_size >= sizeof(OsgReadMeta) before open_read.
+ * - On success, open_read writes sizeof(OsgReadMeta) bytes and sets struct_size
+ *   to sizeof(OsgReadMeta). */
+typedef struct OsgReadMeta {
+  uint32_t struct_size;
+  uint32_t reserved;
+  uint64_t object_size;
+  uint64_t range_start;
+  uint64_t range_end;
+  int64_t generation;
+  uint8_t has_generation;
+  uint8_t reserved2[7];
+} OsgReadMeta;
+
+/* Zero-copy chunk returned by read_stream_next_chunk:
+ * - On clean EOF, returns OSG_STATUS_OK with {NULL, 0, NULL}.
+ * - After a mid-stream error, subsequent read_stream_next_chunk calls continue
+ *   returning an error status rather than clean EOF.
+ * - Non-null handle must be released exactly once via chunk_release (valid even
+ *   after read_stream_close / runtime_destroy). */
+typedef struct OsgChunk {
+  const uint8_t* data;
+  size_t len;
+  void* handle;
+} OsgChunk;
+
+typedef struct OsgVtable {
+  uint32_t abi_version;
+  uint32_t struct_size;
+  void (*status_free)(OsgStatus*);
+  OsgStatus (*runtime_create)(const OsgRuntimeOptions*, OsgRuntime**);
+  int64_t (*runtime_pid)(const OsgRuntime*);
+  void (*runtime_destroy)(OsgRuntime*);
+  OsgStatus (*open_read)(OsgRuntime*, const OsgOpenReadRequest*, OsgReadMeta*,
+                         OsgReadStream**);
+  OsgStatus (*read_stream_next_chunk)(OsgReadStream*, OsgChunk*);
+  void (*chunk_release)(void*);
+  void (*read_stream_close)(OsgReadStream*);
+} OsgVtable;
+
+/* Compatibility export returning the v1 streaming read vtable.
+ * Callers negotiating ABI 1.2 via object_store_gcs_ffi_get_api() in
+ * object_store_gcs_ffi.h receive this same OsgVtable in ObjectStoreGcsFfiV1.streaming. */
+const OsgVtable* object_store_gcs_vtable(void);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* OBJECT_STORE_GCS_H_ */
+
 #ifndef OBJECT_STORE_GCS_FFI_H_
 #define OBJECT_STORE_GCS_FFI_H_
 
@@ -9,7 +151,7 @@ extern "C" {
 #endif
 
 #define OBJECT_STORE_GCS_FFI_ABI_MAJOR 1u
-#define OBJECT_STORE_GCS_FFI_ABI_MINOR 1u
+#define OBJECT_STORE_GCS_FFI_ABI_MINOR 2u
 
 /* Canonical gRPC / Abseil status codes. */
 typedef enum ObjectStoreGcsStatusCode {
@@ -250,7 +392,9 @@ typedef struct ObjectStoreGcsFfiV1 {
   void (*op_destroy)(ObjectStoreGcsOp* op);
   void (*buffer_free)(ObjectStoreGcsBuffer* buffer);
 
-  /* Optional ABI 1.1 extension. Check struct_size and the pointer before use.
+  /* Optional ABI 1.1 extension. Check abi_major == 1, abi_minor >= 1,
+   * struct_size >= offsetof(ObjectStoreGcsFfiV1, read_cached) + sizeof(api->read_cached),
+   * and read_cached != NULL before use.
    * Like read, but unconditional reads may use a finalized descriptor of
    * arbitrary age. The caller must not stamp the result as newly validated.
    * Generation preconditions still require validation against live storage. */
@@ -261,14 +405,25 @@ typedef struct ObjectStoreGcsFfiV1 {
       const ObjectStoreGcsReadOptions* options,
       ObjectStoreGcsReadCallback cb,
       void* user_data);
+
+  /* Optional ABI 1.2 extension. Check abi_major == 1, abi_minor >= 2,
+   * struct_size >= offsetof(ObjectStoreGcsFfiV1, streaming) + sizeof(api->streaming),
+   * and streaming != NULL before use.
+   * Points to the separately versioned and sized OsgVtable for synchronous
+   * streaming reads (same table returned by object_store_gcs_vtable()). */
+  const OsgVtable* streaming;
 } ObjectStoreGcsFfiV1;
 
 /*
- * Single exported symbol for ABI handshake.
- * Caller sets out_api->struct_size = sizeof(ObjectStoreGcsFfiV1).
+ * Negotiated C-ABI handshake entrypoint (exported alongside the legacy
+ * object_store_gcs_vtable() compatibility symbol).
+ * Caller initializes out_api->struct_size to its allocated table capacity
+ * (typically sizeof(ObjectStoreGcsFfiV1)).
+ * Writes only complete fields that fit within the caller's capacity and sets
+ * out_api->struct_size to the populated prefix length on success.
  * Returns OBJECT_STORE_GCS_STATUS_OK (0) on success; non-zero on ABI mismatch
  * or invalid arguments (writing supported abi_major/abi_minor if out_api != NULL
- * and struct_size >= offsetof(ObjectStoreGcsFfiV1, store_open)).
+ * and struct_size >= offsetof(ObjectStoreGcsFfiV1, abi_minor) + sizeof(uint32_t)).
  */
 int32_t object_store_gcs_ffi_get_api(uint32_t requested_abi_major,
                                      ObjectStoreGcsFfiV1* out_api);
