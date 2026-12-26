@@ -19,6 +19,8 @@
 #endif
 #endif
 
+#include <stddef.h>
+
 #include <thread>  // NOLINT
 #include <type_traits>
 
@@ -30,6 +32,18 @@ void TrySetCurrentThreadName(const char* name) {
 #if defined(TENSORSTORE_INTERNAL_USE_PTHREAD)
 #if defined(__APPLE__)
   pthread_setname_np(name);
+#elif defined(__linux__)
+  // Linux pthread_setname_np returns ERANGE when strlen(name) >= 16
+  // (TASK_COMM_LEN including NUL), leaving comm inherited from the parent.
+  constexpr size_t kMaxLinuxThreadNameLen = 15;
+  char truncated[kMaxLinuxThreadNameLen + 1];
+  size_t len = 0;
+  while (len < kMaxLinuxThreadNameLen && name[len] != '\0') {
+    truncated[len] = name[len];
+    ++len;
+  }
+  truncated[len] = '\0';
+  pthread_setname_np(pthread_self(), truncated);
 #else
   pthread_setname_np(pthread_self(), name);
 #endif
