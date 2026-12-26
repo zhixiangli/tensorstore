@@ -75,6 +75,7 @@ using ::tensorstore::internal::MatchesKvsReadResult;
 using ::tensorstore::internal::MatchesKvsReadResultNotFound;
 using ::tensorstore::internal::MatchesListEntry;
 using ::tensorstore::internal_gcs_object_store::HasCachedRead;
+using ::tensorstore::internal_gcs_object_store::HasChunkedRead;
 using ::tensorstore::internal_gcs_object_store::ScopedTestFfiApi;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -110,6 +111,7 @@ struct MockOpImpl {
 
 struct MockBufferImpl {
   std::string data;
+  std::vector<ObjectStoreGcsByteSlice> slices;
   std::atomic<int>* free_counter = nullptr;
 };
 
@@ -134,6 +136,8 @@ class InMemoryMockFfi {
     api_.store_destroy = &StoreDestroy;
     api_.read = &Read;
     api_.read_cached = &ReadCached;
+    api_.read_chunked = &ReadChunked;
+    api_.read_cached_chunked = &ReadCachedChunked;
     api_.write = &Write;
     api_.delete_object = &DeleteObject;
     api_.list = &List;
@@ -158,6 +162,10 @@ class InMemoryMockFfi {
 
   int total_store_opens() const { return total_store_opens_.load(); }
   int cacheable_reads() const { return cacheable_reads_.load(); }
+  int chunked_reads() const { return chunked_reads_.load(); }
+  int legacy_reads() const { return legacy_reads_.load(); }
+
+  void SetChunkSize(size_t chunk_size) { chunk_size_.store(chunk_size); }
   int active_buffers() const { return active_buffers_.load(); }
   int total_buffers_freed() const { return total_buffers_freed_.load(); }
   int total_write_releases() const { return total_write_releases_.load(); }
@@ -271,13 +279,22 @@ class InMemoryMockFfi {
     return Read(store, key, key_len, options, cb, user_data);
   }
 
-  static ObjectStoreGcsOp* Read(ObjectStoreGcsStore* store, const char* key,
-                                size_t key_len,
-                                const ObjectStoreGcsReadOptions* options,
-                                ObjectStoreGcsReadCallback cb,
-                                void* user_data) {
+  static ObjectStoreGcsOp* ReadCachedChunked(
+      ObjectStoreGcsStore* store, const char* key, size_t key_len,
+      const ObjectStoreGcsReadOptions* options,
+      ObjectStoreGcsChunkedReadCallback cb, void* user_data) {
+    reinterpret_cast<StoreHandle*>(store)->owner->cacheable_reads_.fetch_add(1);
+    return ReadChunked(store, key, key_len, options, cb, user_data);
+  }
+
+  static ObjectStoreGcsOp* ReadChunked(ObjectStoreGcsStore* store,
+                                       const char* key, size_t key_len,
+                                       const ObjectStoreGcsReadOptions* options,
+                                       ObjectStoreGcsChunkedReadCallback cb,
+                                       void* user_data) {
     auto* handle = reinterpret_cast<StoreHandle*>(store);
     auto* self = handle->owner;
+    self->chunked_reads_.fetch_add(1);
     std::string key_str(key, key_len);
     ObjectStoreGcsReadOptions opts = *options;
 
@@ -307,7 +324,135 @@ class InMemoryMockFfi {
                  nullptr);
             } else {
               auto* buf =
-                  new MockBufferImpl{"late", &self->total_buffers_freed_};
+                  new MockBufferImpl{"late", {}, &self->total_buffers_freed_};
+              buf->slices.push_back(ObjectStoreGcsByteSlice{
+                  reinterpret_cast<const uint8_t*>(buf->data.data()),
+                  buf->data.size()});
+              self->active_buffers_.fetch_add(1);
+              ObjectStoreGcsChunkedReadResult res = {};
+              res.kind = OBJECT_STORE_GCS_READ_RESULT_VALUE;
+              res.has_generation = 1;
+              res.generation = 1;
+              res.chunks = buf->slices.data();
+              res.num_chunks = buf->slices.size();
+              res.total_len = buf->data.size();
+              res.buffer = reinterpret_cast<ObjectStoreGcsBuffer*>(buf);
+              cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+            }
+          });
+      return reinterpret_cast<ObjectStoreGcsOp*>(op);
+    }
+
+    absl::MutexLock lock(handle->bucket->mutex);
+    auto it = handle->bucket->objects.find(key_str);
+    if (it == handle->bucket->objects.end()) {
+      ObjectStoreGcsChunkedReadResult res = {};
+      res.kind = (opts.has_if_equal && !opts.if_equal_is_no_value)
+                     ? OBJECT_STORE_GCS_READ_RESULT_ABORTED
+                     : OBJECT_STORE_GCS_READ_RESULT_MISSING;
+      cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+      return nullptr;
+    }
+
+    const MockObject& obj = it->second;
+    if (opts.has_if_equal &&
+        (opts.if_equal_is_no_value ||
+         obj.generation != opts.if_equal_generation)) {
+      ObjectStoreGcsChunkedReadResult res = {};
+      res.kind = OBJECT_STORE_GCS_READ_RESULT_ABORTED;
+      cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+      return nullptr;
+    }
+    if (opts.has_if_not_equal && !opts.if_not_equal_is_no_value &&
+        obj.generation == opts.if_not_equal_generation) {
+      ObjectStoreGcsChunkedReadResult res = {};
+      res.kind = OBJECT_STORE_GCS_READ_RESULT_ABORTED;
+      res.has_generation = 1;
+      res.generation = obj.generation;
+      cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+      return nullptr;
+    }
+
+    OptionalByteRangeRequest br{opts.inclusive_min, opts.exclusive_max};
+    auto validated = br.Validate(static_cast<int64_t>(obj.data.size()));
+    if (!validated.ok()) {
+      std::string msg(validated.status().message());
+      cb(user_data, OBJECT_STORE_GCS_STATUS_OUT_OF_RANGE, msg.data(),
+         msg.size(), nullptr);
+      return nullptr;
+    }
+
+    std::string slice =
+        obj.data.substr(static_cast<size_t>(validated->inclusive_min),
+                        static_cast<size_t>(validated->size()));
+    ObjectStoreGcsChunkedReadResult res = {};
+    res.kind = OBJECT_STORE_GCS_READ_RESULT_VALUE;
+    res.has_generation = 1;
+    res.generation = obj.generation;
+    res.validated_at_unix_ns = 123456789;
+    if (!slice.empty()) {
+      auto* buf =
+          new MockBufferImpl{std::move(slice), {}, &self->total_buffers_freed_};
+      const size_t csz = self->chunk_size_.load();
+      if (csz > 0 && csz < buf->data.size()) {
+        for (size_t off = 0; off < buf->data.size(); off += csz) {
+          buf->slices.push_back(ObjectStoreGcsByteSlice{
+              reinterpret_cast<const uint8_t*>(buf->data.data() + off),
+              std::min(csz, buf->data.size() - off)});
+        }
+      } else {
+        buf->slices.push_back(ObjectStoreGcsByteSlice{
+            reinterpret_cast<const uint8_t*>(buf->data.data()),
+            buf->data.size()});
+      }
+      self->active_buffers_.fetch_add(1);
+      res.chunks = buf->slices.data();
+      res.num_chunks = buf->slices.size();
+      res.total_len = buf->data.size();
+      res.buffer = reinterpret_cast<ObjectStoreGcsBuffer*>(buf);
+    }
+    cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+    return nullptr;
+  }
+
+  static ObjectStoreGcsOp* Read(ObjectStoreGcsStore* store, const char* key,
+                                size_t key_len,
+                                const ObjectStoreGcsReadOptions* options,
+                                ObjectStoreGcsReadCallback cb,
+                                void* user_data) {
+    auto* handle = reinterpret_cast<StoreHandle*>(store);
+    auto* self = handle->owner;
+    self->legacy_reads_.fetch_add(1);
+    std::string key_str(key, key_len);
+    ObjectStoreGcsReadOptions opts = *options;
+
+    absl::Notification* started = nullptr;
+    absl::Notification* release = nullptr;
+    bool deliver_value = false;
+    {
+      absl::MutexLock lock(self->mutex_);
+      started = self->block_started_;
+      release = self->block_release_;
+      deliver_value = self->deliver_value_even_if_cancelled_;
+    }
+
+    if (started != nullptr && release != nullptr) {
+      auto* op = new MockOpImpl();
+      {
+        absl::MutexLock lock(self->ops_mutex_);
+        self->active_ops_.fetch_add(1);
+      }
+      absl::MutexLock lock(self->mutex_);
+      self->worker_threads_.emplace_back(
+          [self, op, started, release, deliver_value, cb, user_data]() {
+            if (!started->HasBeenNotified()) started->Notify();
+            release->WaitForNotification();
+            if (op->cancelled.load() && !deliver_value) {
+              cb(user_data, OBJECT_STORE_GCS_STATUS_CANCELLED, "cancelled", 9,
+                 nullptr);
+            } else {
+              auto* buf =
+                  new MockBufferImpl{"late", {}, &self->total_buffers_freed_};
               self->active_buffers_.fetch_add(1);
               ObjectStoreGcsReadResult res = {};
               res.kind = OBJECT_STORE_GCS_READ_RESULT_VALUE;
@@ -372,7 +517,7 @@ class InMemoryMockFfi {
 
     std::string slice = obj.data.substr(static_cast<size_t>(validated->inclusive_min),
                                         static_cast<size_t>(validated->size()));
-    auto* buf = new MockBufferImpl{std::move(slice), &self->total_buffers_freed_};
+    auto* buf = new MockBufferImpl{std::move(slice), {}, &self->total_buffers_freed_};
     self->active_buffers_.fetch_add(1);
 
     ObjectStoreGcsReadResult res = {};
@@ -676,6 +821,9 @@ class InMemoryMockFfi {
 
   ObjectStoreGcsFfiV1 api_ = {};
   std::atomic<int> cacheable_reads_{0};
+  std::atomic<int> chunked_reads_{0};
+  std::atomic<int> legacy_reads_{0};
+  std::atomic<size_t> chunk_size_{0};
   absl::Mutex mutex_;
   absl::Mutex ops_mutex_;
   std::map<std::string, std::shared_ptr<BucketState>> buckets_
@@ -912,6 +1060,17 @@ TEST(GcsObjectStoreTest, ReadAbortedWithZeroGeneration) {
   auto& mock = GetGlobalMock();
   static const ObjectStoreGcsFfiV1 kAbortedGen0Api = [&] {
     auto api = *mock.api();
+    api.read_chunked = [](ObjectStoreGcsStore*, const char*, size_t,
+                          const ObjectStoreGcsReadOptions*,
+                          ObjectStoreGcsChunkedReadCallback cb,
+                          void* user_data) -> ObjectStoreGcsOp* {
+      ObjectStoreGcsChunkedReadResult res = {};
+      res.kind = OBJECT_STORE_GCS_READ_RESULT_ABORTED;
+      res.has_generation = 1;
+      res.generation = 0;
+      cb(user_data, OBJECT_STORE_GCS_STATUS_OK, nullptr, 0, &res);
+      return nullptr;
+    };
     api.read = [](ObjectStoreGcsStore*, const char*, size_t,
                   const ObjectStoreGcsReadOptions*,
                   ObjectStoreGcsReadCallback cb,
@@ -1046,6 +1205,111 @@ TEST(GcsObjectStoreTest, OldApiFallsBackToFreshRead) {
   EXPECT_THAT(kvstore::Read(store, "absent", options).result(),
               MatchesKvsReadResultNotFound());
   EXPECT_EQ(mock.cacheable_reads(), before);
+}
+
+TEST(GcsObjectStoreTest, ChunkedReadMultiChunkLifetimeAndAbi12Fallback) {
+  auto& mock = GetGlobalMock();
+  ScopedTestFfiApi guard(mock.api());
+  mock.ClearBucket("chunked-abi13-bucket");
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store, kvstore::Open({{"driver", "gcs_object_store"},
+                                 {"bucket", "chunked-abi13-bucket"}})
+                      .result());
+
+  // 192 KiB split into 3 x 64 KiB chunks (far above absl::Cord inline size).
+  constexpr size_t kChunk = 64 * 1024;
+  std::string payload(3 * kChunk, '\0');
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>((i * 29 + 3) & 0xff);
+  }
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto written, kvstore::Write(store, "big", absl::Cord(payload)).result());
+  TENSORSTORE_ASSERT_OK(kvstore::Write(store, "empty", absl::Cord()).result());
+
+  struct ResetChunkSize {
+    InMemoryMockFfi* m;
+    ~ResetChunkSize() { m->SetChunkSize(0); }
+  } reset{&mock};
+  mock.SetChunkSize(kChunk);
+
+  const int chunked_before = mock.chunked_reads();
+  const int legacy_before = mock.legacy_reads();
+  const int freed_before = mock.total_buffers_freed();
+  const int active_before = mock.active_buffers();
+
+  // Multi-chunk read_chunked retains the single ObjectStoreGcsBuffer until the
+  // last Cord sub-slice drops.
+  {
+    std::optional<absl::Cord> last_slice;
+    {
+      TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto r,
+                                       kvstore::Read(store, "big").result());
+      EXPECT_EQ(r.value, absl::Cord(payload));
+      EXPECT_EQ(mock.chunked_reads(), chunked_before + 1);
+      EXPECT_EQ(mock.legacy_reads(), legacy_before);
+      EXPECT_EQ(mock.active_buffers(), active_before + 1);
+      EXPECT_EQ(mock.total_buffers_freed(), freed_before);
+      // Keep only a sub-slice inside the final 64 KiB chunk.
+      last_slice = r.value.Subcord(2 * kChunk + 100, kChunk - 100);
+    }
+    // Original ReadResult::value dropped, but last_slice still pins the buffer.
+    EXPECT_EQ(mock.active_buffers(), active_before + 1);
+    EXPECT_EQ(mock.total_buffers_freed(), freed_before);
+    EXPECT_EQ(std::string(*last_slice),
+              payload.substr(2 * kChunk + 100, kChunk - 100));
+  }
+  EXPECT_EQ(mock.active_buffers(), active_before);
+  EXPECT_EQ(mock.total_buffers_freed(), freed_before + 1);
+
+  // read_cached_chunked preserves validated_at_unix_ns.
+  const int cached_before = mock.cacheable_reads();
+  kvstore::ReadOptions cached_opts;
+  cached_opts.staleness_bound = absl::InfinitePast();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto cached, kvstore::Read(store, "big", cached_opts).result());
+  EXPECT_EQ(cached.value, absl::Cord(payload));
+  EXPECT_EQ(cached.stamp.time, absl::FromUnixNanos(123456789));
+  EXPECT_EQ(mock.cacheable_reads(), cached_before + 1);
+  EXPECT_EQ(mock.chunked_reads(), chunked_before + 2);
+
+  // Empty, missing, and aborted via read_chunked.
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto empty_res,
+                                   kvstore::Read(store, "empty").result());
+  EXPECT_TRUE(empty_res.has_value());
+  EXPECT_TRUE(empty_res.value.empty());
+  EXPECT_THAT(kvstore::Read(store, "missing").result(),
+              MatchesKvsReadResultNotFound());
+  kvstore::ReadOptions ne_opts;
+  ne_opts.generation_conditions.if_not_equal = written.generation;
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto aborted, kvstore::Read(store, "big", ne_opts).result());
+  EXPECT_EQ(aborted.state, kvstore::ReadResult::kUnspecified);
+  EXPECT_EQ(aborted.stamp.generation, written.generation);
+
+  // ABI 1.2 fallback when read_chunked / read_cached_chunked are absent.
+  static const ObjectStoreGcsFfiV1 kV12 = [&] {
+    auto api = *mock.api();
+    api.abi_minor = 2;
+    api.struct_size =
+        offsetof(ObjectStoreGcsFfiV1, streaming) + sizeof(api.streaming);
+    api.read_chunked = nullptr;
+    api.read_cached_chunked = nullptr;
+    return api;
+  }();
+  EXPECT_TRUE(HasCachedRead(kV12));
+  EXPECT_FALSE(HasChunkedRead(kV12));
+  ScopedTestFfiApi v12_guard(&kV12);
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store_v12, kvstore::Open({{"driver", "gcs_object_store"},
+                                     {"bucket", "chunked-abi13-bucket"}})
+                          .result());
+  const int c_before = mock.chunked_reads();
+  const int l_before = mock.legacy_reads();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto v12_res, kvstore::Read(store_v12, "big", cached_opts).result());
+  EXPECT_EQ(v12_res.value, absl::Cord(payload));
+  EXPECT_EQ(mock.chunked_reads(), c_before);
+  EXPECT_EQ(mock.legacy_reads(), l_before + 1);
 }
 
 TEST(GcsObjectStoreTest, BatchReadCoalescing) {

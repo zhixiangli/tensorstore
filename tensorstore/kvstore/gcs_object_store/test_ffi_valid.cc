@@ -103,6 +103,20 @@ ObjectStoreGcsOp* StubRead(ObjectStoreGcsStore* /*store*/, const char* /*key*/,
   return nullptr;
 }
 
+[[maybe_unused]] ObjectStoreGcsOp* StubReadChunked(
+    ObjectStoreGcsStore* /*store*/, const char* /*key*/, size_t /*key_len*/,
+    const ObjectStoreGcsReadOptions* /*options*/,
+    ObjectStoreGcsChunkedReadCallback /*cb*/, void* /*user_data*/) {
+  return nullptr;
+}
+
+[[maybe_unused]] ObjectStoreGcsOp* StubReadCachedChunked(
+    ObjectStoreGcsStore* /*store*/, const char* /*key*/, size_t /*key_len*/,
+    const ObjectStoreGcsReadOptions* /*options*/,
+    ObjectStoreGcsChunkedReadCallback /*cb*/, void* /*user_data*/) {
+  return nullptr;
+}
+
 ObjectStoreGcsOp* StubWrite(ObjectStoreGcsStore* /*store*/, const char* /*key*/,
                             size_t /*key_len*/,
                             const ObjectStoreGcsByteSlice* /*chunks*/,
@@ -172,6 +186,9 @@ TEST_FFI_EXPORT int32_t object_store_gcs_ffi_get_api(
   [[maybe_unused]] constexpr size_t kAbi12End =
       offsetof(ObjectStoreGcsFfiV1, streaming) +
       sizeof(ObjectStoreGcsFfiV1::streaming);
+  [[maybe_unused]] constexpr size_t kAbi13End =
+      offsetof(ObjectStoreGcsFfiV1, read_cached_chunked) +
+      sizeof(ObjectStoreGcsFfiV1::read_cached_chunked);
 
   if (out_api == nullptr) {
     return OBJECT_STORE_GCS_STATUS_INVALID_ARGUMENT;
@@ -201,8 +218,8 @@ TEST_FFI_EXPORT int32_t object_store_gcs_ffi_get_api(
     out_api->read_cached = &StubReadCached;
     out_api->struct_size = kAbi11End;
   }
-#elif defined(TEST_FFI_VARIANT_V13)
-  out_api->abi_minor = 3u;
+#elif defined(TEST_FFI_VARIANT_V12)
+  out_api->abi_minor = 2u;
   out_api->struct_size = kAbi10End;
   if (capacity >= kAbi11End) {
     out_api->read_cached = &StubReadCached;
@@ -212,6 +229,46 @@ TEST_FFI_EXPORT int32_t object_store_gcs_ffi_get_api(
     out_api->streaming = &kValidOsgVtable;
     out_api->struct_size = kAbi12End;
   }
+#elif defined(TEST_FFI_VARIANT_V13) || defined(TEST_FFI_VARIANT_V14)
+#if defined(TEST_FFI_VARIANT_V14)
+  out_api->abi_minor = 4u;
+#else
+  out_api->abi_minor = 3u;
+#endif
+  out_api->struct_size = kAbi10End;
+  if (capacity >= kAbi11End) {
+    out_api->read_cached = &StubReadCached;
+    out_api->struct_size = kAbi11End;
+  }
+  if (capacity >= kAbi12End) {
+    out_api->streaming = &kValidOsgVtable;
+    out_api->struct_size = kAbi12End;
+  }
+  if (capacity >= kAbi13End) {
+    out_api->read_chunked = &StubReadChunked;
+    out_api->read_cached_chunked = &StubReadCachedChunked;
+    out_api->struct_size = kAbi13End;
+  }
+#elif defined(TEST_FFI_VARIANT_MALFORMED_V13_NULL_READ_CHUNKED)
+  out_api->abi_minor = 3u;
+  out_api->read_cached = &StubReadCached;
+  out_api->streaming = &kValidOsgVtable;
+  out_api->read_chunked = nullptr;
+  out_api->read_cached_chunked = &StubReadCachedChunked;
+  out_api->struct_size = kAbi13End;
+#elif defined(TEST_FFI_VARIANT_MALFORMED_V13_NULL_READ_CACHED_CHUNKED)
+  out_api->abi_minor = 3u;
+  out_api->read_cached = &StubReadCached;
+  out_api->streaming = &kValidOsgVtable;
+  out_api->read_chunked = &StubReadChunked;
+  out_api->read_cached_chunked = nullptr;
+  out_api->struct_size = kAbi13End;
+#elif defined(TEST_FFI_VARIANT_MALFORMED_V13_PARTIAL_TAIL)
+  out_api->abi_minor = 3u;
+  out_api->read_cached = &StubReadCached;
+  out_api->streaming = &kValidOsgVtable;
+  out_api->read_chunked = &StubReadChunked;
+  out_api->struct_size = offsetof(ObjectStoreGcsFfiV1, read_cached_chunked);
 #elif defined(TEST_FFI_VARIANT_MALFORMED_V11_NULL_READ_CACHED)
   out_api->abi_minor = 1u;
   out_api->read_cached = nullptr;
@@ -240,7 +297,7 @@ TEST_FFI_EXPORT int32_t object_store_gcs_ffi_get_api(
   out_api->read_cached = &StubReadCached;
   out_api->streaming = &kValidOsgVtable;
   out_api->struct_size = sizeof(ObjectStoreGcsFfiV1) + 8;
-#else  // ABI 1.2 default
+#else  // ABI 1.3 default
   out_api->abi_minor = OBJECT_STORE_GCS_FFI_ABI_MINOR;
   out_api->struct_size = kAbi10End;
   if (capacity >= kAbi11End) {
@@ -250,6 +307,11 @@ TEST_FFI_EXPORT int32_t object_store_gcs_ffi_get_api(
   if (capacity >= kAbi12End) {
     out_api->streaming = &kValidOsgVtable;
     out_api->struct_size = kAbi12End;
+  }
+  if (capacity >= kAbi13End) {
+    out_api->read_chunked = &StubReadChunked;
+    out_api->read_cached_chunked = &StubReadCachedChunked;
+    out_api->struct_size = kAbi13End;
   }
 #endif
   return OBJECT_STORE_GCS_STATUS_OK;

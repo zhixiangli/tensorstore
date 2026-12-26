@@ -40,14 +40,24 @@ ABSL_FLAG(std::string, v10_fixture_so, "",
           "Path to valid ABI 1.0 test FFI shared library fixture.");
 ABSL_FLAG(std::string, v11_fixture_so, "",
           "Path to valid ABI 1.1 test FFI shared library fixture.");
+ABSL_FLAG(std::string, v12_fixture_so, "",
+          "Path to valid ABI 1.2 test FFI shared library fixture.");
 ABSL_FLAG(std::string, v13_fixture_so, "",
           "Path to valid ABI 1.3 test FFI shared library fixture.");
+ABSL_FLAG(std::string, v14_fixture_so, "",
+          "Path to valid future ABI 1.4 test FFI shared library fixture.");
 ABSL_FLAG(std::string, legacy_only_fixture_so, "",
           "Path to legacy vtable-only test FFI shared library fixture.");
 ABSL_FLAG(std::string, malformed_v11_null_read_cached_so, "",
           "Path to malformed ABI 1.1 (null read_cached) fixture.");
 ABSL_FLAG(std::string, malformed_v12_null_streaming_so, "",
           "Path to malformed ABI 1.2 (null streaming) fixture.");
+ABSL_FLAG(std::string, malformed_v13_null_read_chunked_so, "",
+          "Path to malformed ABI 1.3 (null read_chunked) fixture.");
+ABSL_FLAG(std::string, malformed_v13_null_read_cached_chunked_so, "",
+          "Path to malformed ABI 1.3 (null read_cached_chunked) fixture.");
+ABSL_FLAG(std::string, malformed_v13_partial_tail_so, "",
+          "Path to malformed ABI 1.3 (partial tail) fixture.");
 ABSL_FLAG(std::string, malformed_partial_tail_so, "",
           "Path to malformed partial-tail fixture.");
 ABSL_FLAG(std::string, malformed_bad_vtable_so, "",
@@ -71,6 +81,7 @@ using ::tensorstore::internal_gcs_object_store::EncodeGenerationPrecondition;
 using ::tensorstore::internal_gcs_object_store::FfiStatusToAbslStatus;
 using ::tensorstore::internal_gcs_object_store::GetFfiApi;
 using ::tensorstore::internal_gcs_object_store::HasCachedRead;
+using ::tensorstore::internal_gcs_object_store::HasChunkedRead;
 using ::tensorstore::internal_gcs_object_store::LabeledSearchPath;
 using ::tensorstore::internal_gcs_object_store::
     LoadFfiApiFromLabeledSearchPaths;
@@ -198,7 +209,7 @@ TEST(FfiLoaderTest, EnvVarOverridesAndFailsFast) {
 // Compile-time ABI layout guards matching R/ffi/include/object_store_gcs*.h.
 static_assert(OBJECT_STORE_GCS_FFI_ABI_MAJOR == 1u,
               "OBJECT_STORE_GCS_FFI_ABI_MAJOR mismatch");
-static_assert(OBJECT_STORE_GCS_FFI_ABI_MINOR == 2u,
+static_assert(OBJECT_STORE_GCS_FFI_ABI_MINOR == 3u,
               "OBJECT_STORE_GCS_FFI_ABI_MINOR mismatch");
 static_assert(offsetof(ObjectStoreGcsFfiV1, struct_size) == 0,
               "ObjectStoreGcsFfiV1.struct_size offset mismatch");
@@ -210,9 +221,17 @@ static_assert(offsetof(ObjectStoreGcsFfiV1, streaming) ==
                   offsetof(ObjectStoreGcsFfiV1, read_cached) +
                       sizeof(ObjectStoreGcsFfiV1::read_cached),
               "ObjectStoreGcsFfiV1.streaming offset mismatch");
-static_assert(sizeof(ObjectStoreGcsFfiV1) ==
+static_assert(offsetof(ObjectStoreGcsFfiV1, read_chunked) ==
                   offsetof(ObjectStoreGcsFfiV1, streaming) +
                       sizeof(ObjectStoreGcsFfiV1::streaming),
+              "ObjectStoreGcsFfiV1.read_chunked offset mismatch");
+static_assert(offsetof(ObjectStoreGcsFfiV1, read_cached_chunked) ==
+                  offsetof(ObjectStoreGcsFfiV1, read_chunked) +
+                      sizeof(ObjectStoreGcsFfiV1::read_chunked),
+              "ObjectStoreGcsFfiV1.read_cached_chunked offset mismatch");
+static_assert(sizeof(ObjectStoreGcsFfiV1) ==
+                  offsetof(ObjectStoreGcsFfiV1, read_cached_chunked) +
+                      sizeof(ObjectStoreGcsFfiV1::read_cached_chunked),
               "ObjectStoreGcsFfiV1 size mismatch");
 static_assert(offsetof(OsgVtable, abi_version) == 0,
               "OsgVtable.abi_version offset mismatch");
@@ -230,6 +249,9 @@ TEST(FfiLoaderTest, Abi11KeepsCachedRead) {
                                sizeof(ObjectStoreGcsFfiV1::read_cached);
   constexpr size_t kAbi12End = offsetof(ObjectStoreGcsFfiV1, streaming) +
                                sizeof(ObjectStoreGcsFfiV1::streaming);
+  constexpr size_t kAbi13End =
+      offsetof(ObjectStoreGcsFfiV1, read_cached_chunked) +
+      sizeof(ObjectStoreGcsFfiV1::read_cached_chunked);
 
   // Valid ABI 1.1 library reports struct_size == kAbi11End (< sizeof 1.2) and
   // keeps cached reads enabled.
@@ -262,26 +284,56 @@ TEST(FfiLoaderTest, Abi11KeepsCachedRead) {
     EXPECT_FALSE(HasCachedRead(*api));
   }
 
-  // Valid ABI 1.2 and future ABI 1.3 libraries keep cached reads enabled.
+  // Valid ABI 1.2 library keeps cached reads enabled and chunked reads off.
   {
-    const std::string path = absl::GetFlag(FLAGS_valid_fixture_so);
+    const std::string path = absl::GetFlag(FLAGS_v12_fixture_so);
+    ASSERT_FALSE(path.empty());
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
                                      LoadFfiApiFromPath(path));
     EXPECT_EQ(api->abi_minor, 2u);
     EXPECT_EQ(api->struct_size, kAbi12End);
     EXPECT_TRUE(HasCachedRead(*api));
+    EXPECT_FALSE(HasChunkedRead(*api));
     EXPECT_NE(api->streaming, nullptr);
+    EXPECT_EQ(api->read_chunked, nullptr);
+    EXPECT_EQ(api->read_cached_chunked, nullptr);
   }
-  {
-    const std::string path = absl::GetFlag(FLAGS_v13_fixture_so);
-    ASSERT_FALSE(path.empty());
+
+  // Valid ABI 1.3 and future ABI 1.4 libraries enable cached + chunked reads.
+  for (const auto& [flag_val, expected_minor] :
+       std::initializer_list<std::pair<std::string, uint32_t>>{
+           {absl::GetFlag(FLAGS_valid_fixture_so), 3u},
+           {absl::GetFlag(FLAGS_v13_fixture_so), 3u},
+           {absl::GetFlag(FLAGS_v14_fixture_so), 4u},
+       }) {
+    ASSERT_FALSE(flag_val.empty());
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
-                                     LoadFfiApiFromPath(path));
-    EXPECT_EQ(api->abi_minor, 3u);
-    EXPECT_EQ(api->struct_size, kAbi12End);
+                                     LoadFfiApiFromPath(flag_val));
+    EXPECT_EQ(api->abi_minor, expected_minor);
+    EXPECT_EQ(api->struct_size, kAbi13End);
     EXPECT_TRUE(HasCachedRead(*api));
+    EXPECT_TRUE(HasChunkedRead(*api));
     EXPECT_NE(api->streaming, nullptr);
+    EXPECT_NE(api->read_chunked, nullptr);
+    EXPECT_NE(api->read_cached_chunked, nullptr);
   }
+
+  // Direct HasChunkedRead boundary checks.
+  ObjectStoreGcsFfiV1 bad_chunked = {};
+  bad_chunked.abi_major = 1u;
+  bad_chunked.abi_minor = 3u;
+  bad_chunked.struct_size = kAbi13End;
+  bad_chunked.read_chunked =
+      reinterpret_cast<decltype(bad_chunked.read_chunked)>(1);
+  EXPECT_FALSE(HasChunkedRead(bad_chunked));  // missing read_cached_chunked
+  bad_chunked.read_cached_chunked =
+      reinterpret_cast<decltype(bad_chunked.read_cached_chunked)>(1);
+  EXPECT_TRUE(HasChunkedRead(bad_chunked));
+  bad_chunked.struct_size = kAbi13End - 1;
+  EXPECT_FALSE(HasChunkedRead(bad_chunked));
+  bad_chunked.struct_size = kAbi13End;
+  bad_chunked.abi_minor = 2u;
+  EXPECT_FALSE(HasChunkedRead(bad_chunked));
 
   // Direct HasCachedRead boundary checks.
   ObjectStoreGcsFfiV1 bad = {};
@@ -303,6 +355,9 @@ TEST(FfiLoaderTest, MalformedTailRejected) {
   const std::string malformed_paths[] = {
       absl::GetFlag(FLAGS_malformed_v11_null_read_cached_so),
       absl::GetFlag(FLAGS_malformed_v12_null_streaming_so),
+      absl::GetFlag(FLAGS_malformed_v13_null_read_chunked_so),
+      absl::GetFlag(FLAGS_malformed_v13_null_read_cached_chunked_so),
+      absl::GetFlag(FLAGS_malformed_v13_partial_tail_so),
       absl::GetFlag(FLAGS_malformed_partial_tail_so),
       absl::GetFlag(FLAGS_malformed_bad_vtable_so),
       absl::GetFlag(FLAGS_malformed_v10_oversized_so),
@@ -418,7 +473,7 @@ TEST(FfiLoaderTest, PythonPackageHintPrecedenceAndNonSwitching) {
     TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
                                      GetFfiApi());
     ASSERT_NE(api, nullptr);
-    EXPECT_EQ(api->abi_minor, 2u);
+    EXPECT_EQ(api->abi_minor, OBJECT_STORE_GCS_FFI_ABI_MINOR);
   }
 
   // 2. RegisterPythonPackageLibraryHint stores path without touching env var.
@@ -479,7 +534,7 @@ TEST(FfiLoaderTest, PythonPackageHintPrecedenceAndNonSwitching) {
       ScopedFfiLibFlag empty_flag(std::string(""));
       TENSORSTORE_ASSERT_OK_AND_ASSIGN(const ObjectStoreGcsFfiV1* api,
                                        GetFfiApi());
-      EXPECT_EQ(api->abi_minor, 2u);
+      EXPECT_EQ(api->abi_minor, OBJECT_STORE_GCS_FFI_ABI_MINOR);
     }
   }
 

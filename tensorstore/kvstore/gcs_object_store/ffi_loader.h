@@ -30,6 +30,10 @@ namespace internal_gcs_object_store {
 /// slot within `api.struct_size`.
 bool HasCachedRead(const ObjectStoreGcsFfiV1& api);
 
+/// Returns true if `api` advertises ABI 1.3+ with populated `read_chunked` and
+/// `read_cached_chunked` slots within `api.struct_size`.
+bool HasChunkedRead(const ObjectStoreGcsFfiV1& api);
+
 /// Returns the process-wide `ObjectStoreGcsFfiV1` function table.
 ///
 /// Resolution order:

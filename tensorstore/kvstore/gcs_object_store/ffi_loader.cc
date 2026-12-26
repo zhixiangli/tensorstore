@@ -255,6 +255,9 @@ constexpr size_t kAbi11End =
 constexpr size_t kAbi12End =
     offsetof(ObjectStoreGcsFfiV1, streaming) +
     sizeof(ObjectStoreGcsFfiV1::streaming);
+constexpr size_t kAbi13End =
+    offsetof(ObjectStoreGcsFfiV1, read_cached_chunked) +
+    sizeof(ObjectStoreGcsFfiV1::read_cached_chunked);
 
 absl::Status ValidateOsgVtable(std::string_view path, const OsgVtable* vtable) {
   if (vtable == nullptr) {
@@ -353,16 +356,33 @@ absl::Status ValidateFfiApiTable(std::string_view path,
         check_fn(reinterpret_cast<const void*>(api.read_cached), "read_cached"));
     return absl::OkStatus();
   }
-  // abi_minor >= 2: caller passed sizeof(ObjectStoreGcsFfiV1) == kAbi12End.
-  if (api.struct_size != kAbi12End) {
+  if (api.abi_minor == 2) {
+    if (api.struct_size != kAbi12End) {
+      return absl::FailedPreconditionError(absl::StrFormat(
+          "Malformed ABI 1.2 object_store_gcs FFI tail in '%s': struct_size "
+          "%zu != %zu.",
+          path, api.struct_size, kAbi12End));
+    }
+    TENSORSTORE_RETURN_IF_ERROR(
+        check_fn(reinterpret_cast<const void*>(api.read_cached), "read_cached"));
+    TENSORSTORE_RETURN_IF_ERROR(ValidateOsgVtable(path, api.streaming));
+    return absl::OkStatus();
+  }
+  // abi_minor >= 3: caller passed sizeof(ObjectStoreGcsFfiV1) == kAbi13End.
+  if (api.struct_size != kAbi13End) {
     return absl::FailedPreconditionError(absl::StrFormat(
         "Malformed ABI 1.%u object_store_gcs FFI tail in '%s': struct_size "
         "%zu != %zu.",
-        api.abi_minor, path, api.struct_size, kAbi12End));
+        api.abi_minor, path, api.struct_size, kAbi13End));
   }
   TENSORSTORE_RETURN_IF_ERROR(
       check_fn(reinterpret_cast<const void*>(api.read_cached), "read_cached"));
   TENSORSTORE_RETURN_IF_ERROR(ValidateOsgVtable(path, api.streaming));
+  TENSORSTORE_RETURN_IF_ERROR(
+      check_fn(reinterpret_cast<const void*>(api.read_chunked), "read_chunked"));
+  TENSORSTORE_RETURN_IF_ERROR(
+      check_fn(reinterpret_cast<const void*>(api.read_cached_chunked),
+               "read_cached_chunked"));
   return absl::OkStatus();
 }
 
@@ -418,6 +438,12 @@ bool HasCachedRead(const ObjectStoreGcsFfiV1& api) {
   return api.abi_major == OBJECT_STORE_GCS_FFI_ABI_MAJOR &&
          api.abi_minor >= 1 && api.struct_size >= kAbi11End &&
          api.read_cached != nullptr;
+}
+
+bool HasChunkedRead(const ObjectStoreGcsFfiV1& api) {
+  return api.abi_major == OBJECT_STORE_GCS_FFI_ABI_MAJOR &&
+         api.abi_minor >= 3 && api.struct_size >= kAbi13End &&
+         api.read_chunked != nullptr && api.read_cached_chunked != nullptr;
 }
 
 Result<const ObjectStoreGcsFfiV1*> LoadFfiApiFromPath(std::string_view path) {

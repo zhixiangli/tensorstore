@@ -1263,4 +1263,30 @@ TEST(GcsObjectStoreFfiE2ETest, MultiChunkCordZeroCopyWrite) {
   TENSORSTORE_ASSERT_OK(kvstore::Delete(store, "payload.bin"));
 }
 
+TEST(GcsObjectStoreFfiE2eTest, MultiStripeChunkedReadRoundtrip) {
+  REQUIRE_FFI_LIB_OR_SKIP();
+  // 5 MiB + 17 bytes exceeds the default 2 MiB read stripe size so ABI 1.3
+  // exercises multi-stripe zero-copy chunked reads end-to-end.
+  constexpr size_t kSize = 5 * 1024 * 1024 + 17;
+  std::string expected(kSize, '\0');
+  for (size_t i = 0; i < kSize; ++i) {
+    expected[i] = static_cast<char>((i * 41 + 11) & 0xff);
+  }
+  auto store = OpenObjectStore("auto", "multi_stripe_read/");
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto write_stamp,
+      kvstore::Write(store, "big.bin", absl::Cord(expected)).result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto read_res, kvstore::Read(store, "big.bin").result());
+  ASSERT_EQ(read_res.state, kvstore::ReadResult::kValue);
+  EXPECT_EQ(read_res.stamp.generation, write_stamp.generation);
+  EXPECT_EQ(std::string(read_res.value), expected);
+  // Keep only a tail sub-slice after releasing the full Cord to confirm
+  // shared external buffer ownership survives partial release.
+  absl::Cord tail = read_res.value.Subcord(kSize - 4096, 4096);
+  read_res = {};
+  EXPECT_EQ(std::string(tail), expected.substr(kSize - 4096, 4096));
+  TENSORSTORE_ASSERT_OK(kvstore::Delete(store, "big.bin"));
+}
+
 }  // namespace

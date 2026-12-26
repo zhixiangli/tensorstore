@@ -151,7 +151,7 @@ extern "C" {
 #endif
 
 #define OBJECT_STORE_GCS_FFI_ABI_MAJOR 1u
-#define OBJECT_STORE_GCS_FFI_ABI_MINOR 2u
+#define OBJECT_STORE_GCS_FFI_ABI_MINOR 3u
 
 /* Canonical gRPC / Abseil status codes. */
 typedef enum ObjectStoreGcsStatusCode {
@@ -200,7 +200,7 @@ typedef struct ObjectStoreGcsStr {
   size_t len;
 } ObjectStoreGcsStr;
 
-/* Non-owning byte slice for chunked writes. */
+/* Non-owning byte slice for chunked writes and ABI 1.3 chunked reads. */
 typedef struct ObjectStoreGcsByteSlice {
   const uint8_t* data;
   size_t len;
@@ -259,6 +259,28 @@ typedef struct ObjectStoreGcsReadResult {
   int64_t validated_at_unix_ns;
 } ObjectStoreGcsReadResult;
 
+/*
+ * Chunked read result delivered to ObjectStoreGcsChunkedReadCallback on
+ * status_code == OK (ABI 1.3+).
+ * chunks[0..num_chunks) contains non-empty slices in logical byte order whose
+ * lengths sum to total_len. If buffer != NULL, the caller takes ownership and
+ * MUST free it via api->buffer_free(buffer); both the chunks array and every
+ * chunk's data pointer remain valid until buffer_free. For empty values
+ * (total_len == 0), chunks == NULL, num_chunks == 0, and buffer == NULL.
+ * validated_at_unix_ns is the start of the live generation check in Unix
+ * nanoseconds, or 0 for fresh reads.
+ */
+typedef struct ObjectStoreGcsChunkedReadResult {
+  uint32_t kind;
+  uint8_t has_generation;
+  int64_t generation;
+  const ObjectStoreGcsByteSlice* chunks;
+  size_t num_chunks;
+  size_t total_len;
+  ObjectStoreGcsBuffer* buffer;
+  int64_t validated_at_unix_ns;
+} ObjectStoreGcsChunkedReadResult;
+
 /* Conditional write / delete options. */
 typedef struct ObjectStoreGcsWriteOptions {
   uint8_t has_if_equal;
@@ -301,6 +323,13 @@ typedef void (*ObjectStoreGcsReadCallback)(
     const char* error_msg,
     size_t error_msg_len,
     const ObjectStoreGcsReadResult* result);
+
+typedef void (*ObjectStoreGcsChunkedReadCallback)(
+    void* user_data,
+    int32_t status_code,
+    const char* error_msg,
+    size_t error_msg_len,
+    const ObjectStoreGcsChunkedReadResult* result);
 
 typedef void (*ObjectStoreGcsWriteCallback)(
     void* user_data,
@@ -412,6 +441,29 @@ typedef struct ObjectStoreGcsFfiV1 {
    * Points to the separately versioned and sized OsgVtable for synchronous
    * streaming reads (same table returned by object_store_gcs_vtable()). */
   const OsgVtable* streaming;
+
+  /* Optional ABI 1.3 extension. Check abi_major == 1, abi_minor >= 3,
+   * struct_size >= offsetof(ObjectStoreGcsFfiV1, read_cached_chunked) +
+   *     sizeof(api->read_cached_chunked),
+   * and both pointers != NULL before use. Both fields are populated together
+   * only when the entire ABI 1.3 tail fits in out_api->struct_size.
+   * Zero-copy counterparts to read and read_cached delivering ordered
+   * non-empty byte slices owned by a single ObjectStoreGcsBuffer. */
+  ObjectStoreGcsOp* (*read_chunked)(
+      ObjectStoreGcsStore* store,
+      const char* key,
+      size_t key_len,
+      const ObjectStoreGcsReadOptions* options,
+      ObjectStoreGcsChunkedReadCallback cb,
+      void* user_data);
+
+  ObjectStoreGcsOp* (*read_cached_chunked)(
+      ObjectStoreGcsStore* store,
+      const char* key,
+      size_t key_len,
+      const ObjectStoreGcsReadOptions* options,
+      ObjectStoreGcsChunkedReadCallback cb,
+      void* user_data);
 } ObjectStoreGcsFfiV1;
 
 /*

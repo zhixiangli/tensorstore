@@ -177,13 +177,24 @@ cc_binary(
 _EXTRA_FFI_TEST_FIXTURES = {
     "test_ffi_v10.so": ["TEST_FFI_VARIANT_V10"],
     "test_ffi_v11.so": ["TEST_FFI_VARIANT_V11"],
+    "test_ffi_v12.so": ["TEST_FFI_VARIANT_V12"],
     "test_ffi_v13.so": ["TEST_FFI_VARIANT_V13"],
+    "test_ffi_v14.so": ["TEST_FFI_VARIANT_V14"],
     "test_ffi_legacy_only.so": ["TEST_FFI_VARIANT_LEGACY_ONLY"],
     "test_ffi_malformed_v11_null_read_cached.so": [
         "TEST_FFI_VARIANT_MALFORMED_V11_NULL_READ_CACHED",
     ],
     "test_ffi_malformed_v12_null_streaming.so": [
         "TEST_FFI_VARIANT_MALFORMED_V12_NULL_STREAMING",
+    ],
+    "test_ffi_malformed_v13_null_read_chunked.so": [
+        "TEST_FFI_VARIANT_MALFORMED_V13_NULL_READ_CHUNKED",
+    ],
+    "test_ffi_malformed_v13_null_read_cached_chunked.so": [
+        "TEST_FFI_VARIANT_MALFORMED_V13_NULL_READ_CACHED_CHUNKED",
+    ],
+    "test_ffi_malformed_v13_partial_tail.so": [
+        "TEST_FFI_VARIANT_MALFORMED_V13_PARTIAL_TAIL",
     ],
     "test_ffi_malformed_partial_tail.so": [
         "TEST_FFI_VARIANT_MALFORMED_PARTIAL_TAIL",
@@ -222,10 +233,15 @@ tensorstore_cc_test(
         "--abi_mismatch_fixture_so=$(location :test_ffi_abi_mismatch.so)",
         "--v10_fixture_so=$(location :test_ffi_v10.so)",
         "--v11_fixture_so=$(location :test_ffi_v11.so)",
+        "--v12_fixture_so=$(location :test_ffi_v12.so)",
         "--v13_fixture_so=$(location :test_ffi_v13.so)",
+        "--v14_fixture_so=$(location :test_ffi_v14.so)",
         "--legacy_only_fixture_so=$(location :test_ffi_legacy_only.so)",
         "--malformed_v11_null_read_cached_so=$(location :test_ffi_malformed_v11_null_read_cached.so)",
         "--malformed_v12_null_streaming_so=$(location :test_ffi_malformed_v12_null_streaming.so)",
+        "--malformed_v13_null_read_chunked_so=$(location :test_ffi_malformed_v13_null_read_chunked.so)",
+        "--malformed_v13_null_read_cached_chunked_so=$(location :test_ffi_malformed_v13_null_read_cached_chunked.so)",
+        "--malformed_v13_partial_tail_so=$(location :test_ffi_malformed_v13_partial_tail.so)",
         "--malformed_partial_tail_so=$(location :test_ffi_malformed_partial_tail.so)",
         "--malformed_bad_vtable_so=$(location :test_ffi_malformed_bad_vtable.so)",
         "--malformed_v10_oversized_so=$(location :test_ffi_malformed_v10_oversized.so)",

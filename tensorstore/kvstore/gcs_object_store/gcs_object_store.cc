@@ -22,6 +22,7 @@
 #include <cassert>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -365,6 +366,63 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
            HasCachedRead(*api);
   }
 
+  static Result<kvstore::ReadResult> DecodeAborted(
+      const kvstore::ReadOptions& options, absl::Time start_time,
+      uint8_t has_generation, int64_t generation) {
+    StorageGeneration gen;
+    if (has_generation) {
+      if (generation == 0 &&
+          StorageGeneration::IsUnknown(options.generation_conditions.if_equal) &&
+          StorageGeneration::IsNoValue(
+              options.generation_conditions.if_not_equal)) {
+        gen = StorageGeneration::NoValue();
+      } else {
+        TENSORSTORE_ASSIGN_OR_RETURN(gen, DecodeStorageGeneration(generation));
+      }
+    } else if (!StorageGeneration::IsUnknown(
+                   options.generation_conditions.if_equal)) {
+      gen = StorageGeneration::Unknown();
+    } else {
+      gen = options.generation_conditions.if_not_equal;
+    }
+    if (StorageGeneration::IsNoValue(gen)) {
+      return kvstore::ReadResult::Missing(start_time);
+    }
+    return kvstore::ReadResult::Unspecified(
+        TimestampedStorageGeneration{std::move(gen), start_time});
+  }
+
+  Result<kvstore::ReadResult> FinalizeValue(absl::Cord cord,
+                                            uint8_t has_generation,
+                                            int64_t generation,
+                                            int64_t validated_at_unix_ns) const {
+    StorageGeneration gen = StorageGeneration::Unknown();
+    if (has_generation) {
+      TENSORSTORE_ASSIGN_OR_RETURN(gen, DecodeStorageGeneration(generation));
+    }
+    gcs_object_store_metrics.bytes_read.IncrementBy(cord.size());
+    // ABI 1.0 only provides the result prefix. On a cache hit, never advance
+    // the validation stamp to the time of this request.
+    auto stamp = start_time;
+    if (AllowCachedRead() && validated_at_unix_ns != 0) {
+      stamp = std::min(stamp, absl::FromUnixNanos(validated_at_unix_ns));
+    }
+    return kvstore::ReadResult::Value(
+        std::move(cord), TimestampedStorageGeneration{std::move(gen), stamp});
+  }
+
+  static void Deliver(internal::IntrusivePtr<ReadOp> self,
+                      Result<kvstore::ReadResult> read_result) {
+    if (!self->promise.result_needed()) {
+      return;
+    }
+    auto executor = self->driver->executor();
+    executor([self = std::move(self),
+              read_result = std::move(read_result)]() mutable {
+      self->promise.SetResult(std::move(read_result));
+    });
+  }
+
   static void OnComplete(void* user_data, int32_t status_code,
                          const char* error_msg, size_t error_msg_len,
                          const ObjectStoreGcsReadResult* result) {
@@ -391,8 +449,6 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
             "object_store_gcs read returned OK with null result");
       }
 
-      // Take ownership of result->buffer immediately so it is never leaked on
-      // any early return path.
       auto free_buffer_if_present = [&]() {
         if (result->buffer != nullptr) {
           api->buffer_free(result->buffer);
@@ -406,29 +462,8 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
         }
         case OBJECT_STORE_GCS_READ_RESULT_ABORTED: {
           free_buffer_if_present();
-          StorageGeneration gen;
-          if (result->has_generation) {
-            if (result->generation == 0 &&
-                StorageGeneration::IsUnknown(
-                    self->options.generation_conditions.if_equal) &&
-                StorageGeneration::IsNoValue(
-                    self->options.generation_conditions.if_not_equal)) {
-              gen = StorageGeneration::NoValue();
-            } else {
-              TENSORSTORE_ASSIGN_OR_RETURN(
-                  gen, DecodeStorageGeneration(result->generation));
-            }
-          } else if (!StorageGeneration::IsUnknown(
-                         self->options.generation_conditions.if_equal)) {
-            gen = StorageGeneration::Unknown();
-          } else {
-            gen = self->options.generation_conditions.if_not_equal;
-          }
-          if (StorageGeneration::IsNoValue(gen)) {
-            return kvstore::ReadResult::Missing(self->start_time);
-          }
-          return kvstore::ReadResult::Unspecified(
-              TimestampedStorageGeneration{std::move(gen), self->start_time});
+          return DecodeAborted(self->options, self->start_time,
+                               result->has_generation, result->generation);
         }
         case OBJECT_STORE_GCS_READ_RESULT_VALUE: {
           absl::Cord cord;
@@ -446,23 +481,12 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
             cord = absl::Cord(std::string_view(
                 reinterpret_cast<const char*>(result->data), result->len));
           }
-
-          StorageGeneration gen = StorageGeneration::Unknown();
-          if (result->has_generation) {
-            TENSORSTORE_ASSIGN_OR_RETURN(
-                gen, DecodeStorageGeneration(result->generation));
-          }
-          gcs_object_store_metrics.bytes_read.IncrementBy(cord.size());
-          // ABI 1.0 only provides the result prefix. On a cache hit, never
-          // advance the validation stamp to the time of this request.
-          auto stamp = self->start_time;
-          if (self->AllowCachedRead() && result->validated_at_unix_ns != 0) {
-            stamp = std::min(stamp,
-                             absl::FromUnixNanos(result->validated_at_unix_ns));
-          }
-          return kvstore::ReadResult::Value(
-              std::move(cord),
-              TimestampedStorageGeneration{std::move(gen), stamp});
+          // ABI 1.0 only provides the result prefix; guard tail access behind
+          // AllowCachedRead() (which requires ABI 1.1+ read_cached).
+          const int64_t validated_ns =
+              self->AllowCachedRead() ? result->validated_at_unix_ns : 0;
+          return self->FinalizeValue(std::move(cord), result->has_generation,
+                                     result->generation, validated_ns);
         }
         default: {
           free_buffer_if_present();
@@ -472,14 +496,115 @@ struct ReadOp : public internal::AtomicReferenceCount<ReadOp> {
       }
     }();
 
-    if (!self->promise.result_needed()) {
-      return;
-    }
-    auto executor = self->driver->executor();
-    executor([self = std::move(self),
-              read_result = std::move(read_result)]() mutable {
-      self->promise.SetResult(std::move(read_result));
-    });
+    Deliver(std::move(self), std::move(read_result));
+  }
+
+  static void OnCompleteChunked(
+      void* user_data, int32_t status_code, const char* error_msg,
+      size_t error_msg_len, const ObjectStoreGcsChunkedReadResult* result) {
+    internal::IntrusivePtr<ReadOp> self(static_cast<ReadOp*>(user_data),
+                                        internal::adopt_object_ref);
+    const auto* api = self->driver->api();
+
+    auto latency = absl::Now() - self->start_time;
+    gcs_object_store_metrics.read_latency_ms.Observe(
+        absl::ToInt64Milliseconds(latency));
+
+    Result<kvstore::ReadResult> read_result = [&]() -> Result<kvstore::ReadResult> {
+      absl::Status status = FfiStatusToAbslStatus(
+          status_code,
+          std::string_view(error_msg ? error_msg : "", error_msg_len));
+      if (!status.ok()) {
+        if (result != nullptr && result->buffer != nullptr) {
+          api->buffer_free(result->buffer);
+        }
+        return status;
+      }
+      if (result == nullptr) {
+        return absl::InternalError(
+            "object_store_gcs chunked read returned OK with null result");
+      }
+
+      auto free_buffer_if_present = [&]() {
+        if (result->buffer != nullptr) {
+          api->buffer_free(result->buffer);
+        }
+      };
+
+      switch (result->kind) {
+        case OBJECT_STORE_GCS_READ_RESULT_MISSING: {
+          free_buffer_if_present();
+          return kvstore::ReadResult::Missing(self->start_time);
+        }
+        case OBJECT_STORE_GCS_READ_RESULT_ABORTED: {
+          free_buffer_if_present();
+          return DecodeAborted(self->options, self->start_time,
+                               result->has_generation, result->generation);
+        }
+        case OBJECT_STORE_GCS_READ_RESULT_VALUE: {
+          absl::Cord cord;
+          if (result->buffer != nullptr) {
+            // Take ownership immediately so every early return frees buffer.
+            std::shared_ptr<ObjectStoreGcsBuffer> shared_buf(
+                result->buffer,
+                [api](ObjectStoreGcsBuffer* p) { api->buffer_free(p); });
+            if (result->num_chunks > 0) {
+              if (result->chunks == nullptr) {
+                return absl::InternalError(
+                    "object_store_gcs chunked read returned null chunks with "
+                    "non-zero num_chunks");
+              }
+              for (size_t i = 0; i < result->num_chunks; ++i) {
+                const ObjectStoreGcsByteSlice& slice = result->chunks[i];
+                if (slice.len == 0) continue;
+                if (slice.data == nullptr) {
+                  return absl::InternalError(
+                      "object_store_gcs chunked read returned null chunk data "
+                      "with non-zero len");
+                }
+                cord.Append(absl::MakeCordFromExternal(
+                    std::string_view(reinterpret_cast<const char*>(slice.data),
+                                     slice.len),
+                    [shared_buf](std::string_view) {}));
+              }
+            }
+          } else if (result->num_chunks > 0 || result->total_len > 0) {
+            if (result->chunks == nullptr) {
+              return absl::InternalError(
+                  "object_store_gcs chunked read returned null chunks with "
+                  "non-zero payload");
+            }
+            for (size_t i = 0; i < result->num_chunks; ++i) {
+              const ObjectStoreGcsByteSlice& slice = result->chunks[i];
+              if (slice.len == 0) continue;
+              if (slice.data == nullptr) {
+                return absl::InternalError(
+                    "object_store_gcs chunked read returned null chunk data "
+                    "with non-zero len");
+              }
+              cord.Append(std::string_view(
+                  reinterpret_cast<const char*>(slice.data), slice.len));
+            }
+          }
+          if (cord.size() != result->total_len) {
+            return absl::InternalError(absl::StrFormat(
+                "object_store_gcs chunked read total_len mismatch: got %zu "
+                "bytes across %zu chunks, declared %zu",
+                cord.size(), result->num_chunks, result->total_len));
+          }
+          return self->FinalizeValue(std::move(cord), result->has_generation,
+                                     result->generation,
+                                     result->validated_at_unix_ns);
+        }
+        default: {
+          free_buffer_if_present();
+          return absl::InternalError(absl::StrFormat(
+              "Unknown object_store_gcs read result kind: %u", result->kind));
+        }
+      }
+    }();
+
+    Deliver(std::move(self), std::move(read_result));
   }
 };
 
@@ -1017,9 +1142,17 @@ Future<kvstore::ReadResult> GcsObjectStoreKeyValueStore::ReadImpl(
       [op_state] { op_state->op.Cancel(); });
 
   intrusive_ptr_increment(op_state.get());
-  auto read = op_state->AllowCachedRead() ? api_->read_cached : api_->read;
-  ObjectStoreGcsOp* raw_op = read(store_, key.data(), key.size(), &ffi_opts,
-                                  &ReadOp::OnComplete, op_state.get());
+  ObjectStoreGcsOp* raw_op = nullptr;
+  if (HasChunkedRead(*api_)) {
+    auto read_chunked = op_state->AllowCachedRead() ? api_->read_cached_chunked
+                                                    : api_->read_chunked;
+    raw_op = read_chunked(store_, key.data(), key.size(), &ffi_opts,
+                          &ReadOp::OnCompleteChunked, op_state.get());
+  } else {
+    auto read = op_state->AllowCachedRead() ? api_->read_cached : api_->read;
+    raw_op = read(store_, key.data(), key.size(), &ffi_opts,
+                  &ReadOp::OnComplete, op_state.get());
+  }
   op_state->op.SetOp(raw_op);
   return std::move(pair.future);
 }
